@@ -579,6 +579,7 @@ def kill_locking_processes(path: str, log_cb=None) -> None:
         for pid in find_locking_pids_windows(t):
             pids.add(pid)
 
+    import time
     for pid in pids:
         if log_cb:
             log_cb(f"[Kill] Beende blockierenden Prozess PID {pid}...\n")
@@ -588,6 +589,8 @@ def kill_locking_processes(path: str, log_cb=None) -> None:
             stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
+    if pids:
+        time.sleep(0.25)
 
     # Fallback: falls eine EXE mit identischem Namen läuft
     base = os.path.basename(path)
@@ -623,17 +626,28 @@ def hardcore_delete_path(path: str, kill_locks: bool = True, log_cb=None) -> tup
     if kill_locks:
         kill_locking_processes(path, log_cb=log_cb)
 
-    try:
-        if os.path.isdir(path):
-            shutil.rmtree(path, onerror=_force_writable)
-        else:
-            try:
-                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-            except Exception:
-                pass
-            os.remove(path)
-        return True, "Endgültig gelöscht"
-    except Exception as exc:
+    import time
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path, onerror=_force_writable)
+            else:
+                try:
+                    os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+                except Exception:
+                    pass
+                os.remove(path)
+            return True, "Endgültig gelöscht"
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 3:
+                if kill_locks and attempt == 1:
+                    kill_locking_processes(path, log_cb=log_cb)
+                time.sleep(0.2 * (attempt + 1))
+
+    exc = last_exc if last_exc is not None else RuntimeError("Unbekannter Löschfehler")
+    if True:
         if os.name == "nt":
             # Letzte Eskalation: beim nächsten Neustart entfernen (MOVEFILE_DELAY_UNTIL_REBOOT = 0x4)
             try:
@@ -1312,6 +1326,7 @@ class RobocopyWorkbench:
             "unblock": bool(self.unblock_var.get()),
             "auto_unzip": bool(self.auto_unzip_var.get()),
             "backup_files": bool(self.backup_files_var.get()),
+            "kill_locks_explorer": bool(self.kill_locks_explorer_var.get()),
             "nuke_dir": self.nuke_dir_var.get().strip().strip('"') or get_app_dir(),
             "col_widths": self.col_widths,
             "options": {
@@ -2672,7 +2687,10 @@ class RobocopyWorkbench:
         self._make_btn(row_a, "Massenumbenennung...", self.batch_rename_dialog).pack(side="left", padx=(0, 6))
         self._make_btn(row_a, "Als ZIP packen...", self.zip_selected_items).pack(side="left", padx=(0, 6))
         self._make_btn(row_a, "Auswahl entpacken...", self.choose_unzip_popup).pack(side="left", padx=(0, 6))
-        self._make_btn(row_a, "Zulassen anwenden", self.unblock_selected_items).pack(side="left")
+        self._make_btn(row_a, "Zulassen anwenden", self.unblock_selected_items).pack(side="left", padx=(0, 6))
+        self._make_btn(row_a, "Sperren lösen (ohne Löschen)", self.release_locks_only).pack(side="left")
+
+        self.kill_locks_explorer_var = tk.BooleanVar(value=bool(self.config_data.get("kill_locks_explorer", False)))
 
         row_b = tk.Frame(act_card, bg=self.bg_card)
         row_b.pack(fill="x")
@@ -3345,7 +3363,30 @@ class RobocopyWorkbench:
         finally:
             menu.grab_release()
 
+    def release_locks_only(self):
+        sel = self._get_checked_or_selected_iids()
+        if not sel:
+            messagebox.showinfo("Nichts markiert", "Bitte zuerst Ordner oder Dateien anhaken oder markieren.")
+            return
+        freed = 0
+        for iid in sel:
+            rec = self.entries_by_iid.get(iid)
+            if not rec or not os.path.exists(rec["path"]):
+                continue
+            p = rec["path"]
+            with self._admin_ctx():
+                kill_locking_processes(p, log_cb=self.append_log)
+            freed += 1
+            self._sync_tree_row(iid)
+        if freed:
+            self.append_log(f"[Sperren lösen] Blockierende Programme für {freed} Element(e) geprüft/beendet (ohne Löschen).\n")
+            messagebox.showinfo("Sperren gelöst", f"Blockierende Programme geprüft/beendet ({freed} Element(e)). Dateien blieben unangetastet.")
+
     def _extract_single_zip(self, zip_path: str, dest_dir: str):
+        if self.kill_locks_explorer_var.get():
+            with self._admin_ctx():
+                kill_locking_processes(zip_path, log_cb=self.append_log)
+                kill_locking_processes(dest_dir, log_cb=self.append_log)
         if self.unblock_var.get():
             unblock_file_zone_identifier(zip_path)
         os.makedirs(dest_dir, exist_ok=True)
@@ -3484,6 +3525,8 @@ class RobocopyWorkbench:
             if not rec or rec["is_dir"]:
                 continue
             with self._admin_ctx():
+                if self.kill_locks_explorer_var.get():
+                    kill_locking_processes(rec["path"], log_cb=self.append_log)
                 ok, _msg = unblock_file_zone_identifier(rec["path"])
             if ok:
                 count += 1
