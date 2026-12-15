@@ -2139,7 +2139,7 @@ class RobocopyWorkbench:
         else:
             cmd = ["robocopy", norm_source, norm_target]
             if depth_val > 0:
-                cmd.append(f"/LEV:{depth_val}")
+                cmd.extend(["/E", f"/LEV:{depth_val}"])
             elif self.opt_e_var.get() or self.opt_create_var.get():
                 cmd.append("/E")
 
@@ -2547,7 +2547,7 @@ class RobocopyWorkbench:
         ).pack(side="left", padx=(0, 6))
         self._make_btn(row_a, "Massenumbenennung...", self.batch_rename_dialog).pack(side="left", padx=(0, 6))
         self._make_btn(row_a, "Als ZIP packen...", self.zip_selected_items).pack(side="left", padx=(0, 6))
-        self._make_btn(row_a, "Auswahl entpacken", self.unzip_selected_items).pack(side="left", padx=(0, 6))
+        self._make_btn(row_a, "Auswahl entpacken...", self.choose_unzip_popup).pack(side="left", padx=(0, 6))
         self._make_btn(row_a, "Zulassen anwenden", self.unblock_selected_items).pack(side="left")
 
         row_b = tk.Frame(act_card, bg=self.bg_card)
@@ -3204,6 +3204,124 @@ class RobocopyWorkbench:
         except Exception as exc:
             messagebox.showerror("ZIP-Fehler", f"Konnte ZIP nicht erstellen:\n{exc}")
 
+    def choose_unzip_popup(self):
+        """Entscheider für ZIP-Entpacken: 'Schnell hier' oder 'Verzeichnis'."""
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Nichts markiert", "Bitte zuerst eine ZIP-Datei markieren.")
+            return
+
+        menu = tk.Menu(self.root, tearoff=0, bg=self.bg_input, fg=self.fg_text)
+        menu.add_command(label="Schnell hier", command=self.unzip_selected_items)
+        menu.add_command(label="Verzeichnis", command=self.unzip_to_named_dir_dialog)
+        try:
+            x = self.root.winfo_pointerx()
+            y = self.root.winfo_pointery()
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _extract_single_zip(self, zip_path: str, dest_dir: str):
+        if self.unblock_var.get():
+            unblock_file_zone_identifier(zip_path)
+        os.makedirs(dest_dir, exist_ok=True)
+        with self._admin_ctx(), pyzipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(dest_dir)
+        if self.unblock_var.get():
+            for r_dir, _dirs, files in os.walk(dest_dir):
+                for fn in files:
+                    unblock_file_zone_identifier(os.path.join(r_dir, fn))
+
+    def unzip_to_named_dir_dialog(self):
+        sel = self.tree.selection()
+        zip_recs = [
+            self.entries_by_iid.get(iid)
+            for iid in sel
+            if self.entries_by_iid.get(iid)
+            and not self.entries_by_iid[iid]["is_dir"]
+            and self.entries_by_iid[iid]["path"].lower().endswith(".zip")
+        ]
+        if not zip_recs:
+            messagebox.showinfo("Keine ZIP-Datei", "Bitte zuerst eine ZIP-Datei markieren.")
+            return
+
+        first_rec = zip_recs[0]
+        assert first_rec is not None
+        first_base = os.path.basename(first_rec["path"])
+        suggested_name = os.path.splitext(first_base)[0] or first_base
+        parent_dir = os.path.dirname(first_rec["path"])
+
+        win = tk.Toplevel(self.root)
+        win.title("Zielverzeichnis anlegen & entpacken")
+        win.configure(bg=self.bg_card)
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+
+        wrap = tk.Frame(win, bg=self.bg_card, padx=16, pady=14)
+        wrap.pack(fill="both", expand=True)
+
+        tk.Label(
+            wrap,
+            text="Zielverzeichnis festlegen (wird bei 'Übernehmen' angelegt & entpackt):",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+
+        dir_name_var = tk.StringVar(value=suggested_name)
+        entry = tk.Entry(
+            wrap,
+            textvariable=dir_name_var,
+            width=42,
+            bg=self.bg_input,
+            fg=self.fg_text,
+            relief="solid",
+            bd=1,
+            font=("Segoe UI", 9),
+        )
+        entry.pack(fill="x", pady=(0, 12), ipady=3)
+        entry.select_range(0, tk.END)
+        entry.icursor(tk.END)
+        entry.focus_set()
+
+        def confirm_and_run():
+            chosen_name = dir_name_var.get().strip()
+            if not chosen_name:
+                messagebox.showwarning("Name fehlt", "Bitte einen Verzeichnisnamen angeben.", parent=win)
+                return
+            win.destroy()
+            done = 0
+            for rec in zip_recs:
+                assert rec is not None
+                p = rec["path"]
+                base_dir = os.path.dirname(p)
+                target_subdir = os.path.join(base_dir, chosen_name)
+                try:
+                    self._extract_single_zip(p, target_subdir)
+                    done += 1
+                except Exception as exc:
+                    messagebox.showerror("Entpackfehler", f"Fehler beim Entpacken von '{os.path.basename(p)}':\n{exc}")
+            if done:
+                self.append_log(f"[Entpacken] {done} ZIP-Archiv(e) in Unterordner '{chosen_name}' entpackt.\n")
+                self.refresh_explorer_list()
+
+        entry.bind("<Return>", lambda _e: confirm_and_run())
+        entry.bind("<Escape>", lambda _e: win.destroy())
+
+        btn_row = tk.Frame(wrap, bg=self.bg_card)
+        btn_row.pack(fill="x")
+        self._make_btn(
+            btn_row,
+            "Übernehmen",
+            confirm_and_run,
+            bg=self.accent_primary,
+            fg="#ffffff",
+            active_bg=self.accent_primary_hover,
+        ).pack(side="left", padx=(0, 8))
+        self._make_btn(btn_row, "Abbrechen", win.destroy).pack(side="left")
+
     def unzip_selected_items(self):
         sel = self.tree.selection()
         if not sel:
@@ -3219,17 +3337,9 @@ class RobocopyWorkbench:
             if not p.lower().endswith(".zip"):
                 continue
 
-            if self.unblock_var.get():
-                unblock_file_zone_identifier(p)
-
             dest_dir = os.path.dirname(p)
             try:
-                with self._admin_ctx(), pyzipfile.ZipFile(p, "r") as zf:
-                    zf.extractall(dest_dir)
-                if self.unblock_var.get():
-                    for r_dir, _dirs, files in os.walk(dest_dir):
-                        for fn in files:
-                            unblock_file_zone_identifier(os.path.join(r_dir, fn))
+                self._extract_single_zip(p, dest_dir)
                 done += 1
             except Exception as exc:
                 messagebox.showerror("Entpackfehler", f"Fehler beim Entpacken von '{os.path.basename(p)}':\n{exc}")
