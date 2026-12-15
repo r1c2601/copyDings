@@ -1728,19 +1728,20 @@ class RobocopyWorkbench:
         )
 
         self.select_all_header_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(
-            admin_panel,
-            text="Alle ☑",
+        self.chk_select_all_header = tk.Checkbutton(
+            top_nav_card,
+            text="Alle anhaken",
             variable=self.select_all_header_var,
             command=self.toggle_all_header_checkboxes,
             bg=self.bg_card,
-            fg=self.fg_text,
+            fg="#0f172a",
             activebackground=self.bg_card,
-            activeforeground=self.fg_text,
-            selectcolor=self.bg_input,
+            activeforeground="#0f172a",
+            selectcolor="#ffffff",
             font=("Segoe UI", 8, "bold"),
             cursor="hand2",
-        ).pack(side="right", padx=(0, 10))
+        )
+        self.chk_select_all_header.pack(side="left", padx=(14, 0))
 
         self._tab_host = tk.Frame(shell, bg=self.bg_app)
         self._tab_host.pack(fill="both", expand=True)
