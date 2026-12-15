@@ -2811,7 +2811,7 @@ class RobocopyWorkbench:
             active_bg=self.accent_success_hover,
         ).pack(side="left", padx=(0, 5))
         self._make_btn(row_a1, "Ablageort öffnen", self.open_selected_location).pack(side="left", padx=(0, 5))
-        self._make_btn(row_a1, "Umbenennen...", self.batch_rename_dialog).pack(side="left", padx=(0, 5))
+        self._make_btn(row_a1, "Umbenennen...", self.choose_rename_popup).pack(side="left", padx=(0, 5))
 
         row_a2 = tk.Frame(act_card, bg=self.bg_card)
         row_a2.pack(fill="x", pady=(0, 4))
@@ -3368,60 +3368,178 @@ class RobocopyWorkbench:
             rec["ext"] = e_part
             self._sync_tree_row(iid)
 
-    def batch_rename_dialog(self):
+    def choose_rename_popup(self):
         sel = self._get_checked_or_selected_iids()
         if not sel:
-            messagebox.showinfo("Nichts markiert", "Bitte zuerst Elemente für die Massenumbenennung anhaken oder markieren.")
+            messagebox.showinfo("Nichts markiert", "Bitte zuerst eine oder mehrere Dateien anhaken.")
+            return
+        menu = tk.Menu(self.root, tearoff=0, bg=self.bg_input, fg=self.fg_text)
+        menu.add_command(label="Einzeln umbenennen...", command=self.single_rename_dialog)
+        menu.add_command(label="Mehrfachumbenennen (Serie)...", command=self.batch_rename_dialog)
+        try:
+            x = self.root.winfo_pointerx()
+            y = self.root.winfo_pointery()
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def single_rename_dialog(self):
+        sel = self._get_checked_or_selected_iids()
+        if not sel:
+            messagebox.showinfo("Nichts markiert", "Bitte zuerst eine Datei anhaken.")
+            return
+        iid = sel[0]
+        rec = self.entries_by_iid.get(iid)
+        if not rec:
             return
 
         win = tk.Toplevel(self.root)
-        win.title("Massenumbenennung")
+        win.title("Einzeln umbenennen")
         win.configure(bg=self.bg_card)
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+
+        wrap = tk.Frame(win, bg=self.bg_card, padx=14, pady=12)
+        wrap.pack(fill="both", expand=True)
+
+        ext_hint = f".{rec['ext']}" if rec["ext"] else "(Ordner / ohne Endung)"
+        tk.Label(
+            wrap,
+            text=f"Neuer Dateiname (Endung {ext_hint} bleibt erhalten):",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+
+        name_var = tk.StringVar(value=rec["name"])
+        entry = tk.Entry(
+            wrap,
+            textvariable=name_var,
+            width=38,
+            bg=self.bg_input,
+            fg=self.fg_text,
+            relief="solid",
+            bd=1,
+            font=("Segoe UI", 9),
+        )
+        entry.pack(fill="x", pady=(0, 10), ipady=3)
+        entry.select_range(0, tk.END)
+        entry.focus_set()
+
+        def apply_single():
+            new_stem = name_var.get().strip()
+            if not new_stem:
+                messagebox.showwarning("Name fehlt", "Bitte einen Namen angeben.", parent=win)
+                return
+            win.destroy()
+            new_filename = join_name_and_ext(new_stem, rec["ext"], rec["is_dir"])
+            old_p = rec["path"]
+            new_p = os.path.join(os.path.dirname(old_p), new_filename)
+            if os.path.normcase(old_p) == os.path.normcase(new_p):
+                if old_p != new_p:
+                    self._apply_rename(iid, old_p, new_p)
+                return
+            if os.path.exists(new_p):
+                dlg = ConflictDecisionDialog(self.root, new_filename, show_apply_all=False)
+                if dlg.choice == "cancel" or dlg.choice is None:
+                    return
+                if dlg.choice == "rename_alt":
+                    alt_p = make_unique_alt_path(new_p)
+                    os.rename(new_p, alt_p)
+                elif dlg.choice == "overwrite":
+                    if os.path.isdir(new_p):
+                        shutil.rmtree(new_p)
+                    else:
+                        os.remove(new_p)
+            self._apply_rename(iid, old_p, new_p)
+
+        entry.bind("<Return>", lambda _e: apply_single())
+        entry.bind("<Escape>", lambda _e: win.destroy())
+
+        btn_row = tk.Frame(wrap, bg=self.bg_card)
+        btn_row.pack(fill="x")
+        self._make_btn(
+            btn_row,
+            "Übernehmen",
+            apply_single,
+            bg=self.accent_primary,
+            fg="#ffffff",
+            active_bg=self.accent_primary_hover,
+        ).pack(side="left", padx=(0, 8))
+        self._make_btn(btn_row, "Abbrechen", win.destroy).pack(side="left")
+
+    def batch_rename_dialog(self):
+        sel = self._get_checked_or_selected_iids()
+        if not sel:
+            messagebox.showinfo("Nichts markiert", "Bitte zuerst Elemente für das Mehrfachumbenennen anhaken.")
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("Mehrfachumbenennen (Serie)")
+        win.configure(bg=self.bg_card)
+        win.resizable(False, False)
         win.transient(self.root)
         win.grab_set()
 
         pad = {"padx": 12, "pady": 6}
-        tk.Label(win, text="Suchen (in Dateiname):", bg=self.bg_card, fg=self.fg_text).grid(
+        tk.Label(win, text="Neuer Dateiname (Basis):", bg=self.bg_card, fg=self.fg_text).grid(
             row=0, column=0, sticky="w", **pad
         )
-        find_var = tk.StringVar()
-        tk.Entry(win, textvariable=find_var, width=32, bg=self.bg_input).grid(row=0, column=1, **pad)
+        base_var = tk.StringVar()
+        tk.Entry(win, textvariable=base_var, width=32, bg=self.bg_input).grid(row=0, column=1, **pad)
 
-        tk.Label(win, text="Ersetzen durch:", bg=self.bg_card, fg=self.fg_text).grid(
+        tk.Label(win, text="Startnummer / Präfix:", bg=self.bg_card, fg=self.fg_text).grid(
             row=1, column=0, sticky="w", **pad
         )
-        repl_var = tk.StringVar()
-        tk.Entry(win, textvariable=repl_var, width=32, bg=self.bg_input).grid(row=1, column=1, **pad)
+        prefix_var = tk.StringVar()
+        tk.Entry(win, textvariable=prefix_var, width=32, bg=self.bg_input).grid(row=1, column=1, **pad)
 
-        tk.Label(win, text="Präfix vorne:", bg=self.bg_card, fg=self.fg_text).grid(
+        tk.Label(win, text="Zusatz vor Endung:", bg=self.bg_card, fg=self.fg_text).grid(
             row=2, column=0, sticky="w", **pad
         )
-        prefix_var = tk.StringVar()
-        tk.Entry(win, textvariable=prefix_var, width=32, bg=self.bg_input).grid(row=2, column=1, **pad)
-
-        tk.Label(win, text="Suffix hinten:", bg=self.bg_card, fg=self.fg_text).grid(
-            row=3, column=0, sticky="w", **pad
-        )
         suffix_var = tk.StringVar()
-        tk.Entry(win, textvariable=suffix_var, width=32, bg=self.bg_input).grid(row=3, column=1, **pad)
+        tk.Entry(win, textvariable=suffix_var, width=32, bg=self.bg_input).grid(row=2, column=1, **pad)
+
+        auto_num_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            win,
+            text="Nummer automatisch hochzählen (z. B. 02_..., 03_..., 04_...)",
+            variable=auto_num_var,
+            bg=self.bg_card,
+            fg=self.fg_text,
+            selectcolor=self.bg_input,
+            font=("Segoe UI", 8),
+        ).grid(row=3, column=0, columnspan=2, sticky="w", padx=12, pady=(2, 6))
 
         def apply_batch():
-            f_str = find_var.get()
-            r_str = repl_var.get()
-            pre = prefix_var.get()
-            suf = suffix_var.get()
+            raw_base = base_var.get().strip()
+            raw_pre = prefix_var.get().strip()
+            raw_suf = suffix_var.get().strip()
+            count_up = bool(auto_num_var.get())
             win.destroy()
 
+            m_num = re.match(r"^(\d+)(.*)$", raw_pre)
+            start_num = int(m_num.group(1)) if m_num else None
+            num_width = len(m_num.group(1)) if m_num else 0
+            pre_sep = m_num.group(2) if m_num else ""
+
             batch_mode: str | None = None
-            for iid in sel:
+            for idx, iid in enumerate(sel):
                 rec = self.entries_by_iid.get(iid)
                 if not rec:
                     continue
-                base_n = rec["name"]
-                if f_str:
-                    base_n = base_n.replace(f_str, r_str)
-                base_n = f"{pre}{base_n}{suf}"
-                new_filename = join_name_and_ext(base_n, rec["ext"], rec["is_dir"])
+
+                stem = raw_base if raw_base else rec["name"]
+                if count_up and start_num is not None:
+                    cur_n = start_num + idx
+                    pre_part = f"{str(cur_n).zfill(num_width)}{pre_sep}"
+                else:
+                    pre_part = raw_pre
+
+                final_stem = f"{pre_part}{stem}{raw_suf}"
+                new_filename = join_name_and_ext(final_stem, rec["ext"], rec["is_dir"])
                 if not new_filename:
                     continue
 
@@ -3463,7 +3581,7 @@ class RobocopyWorkbench:
                 self._apply_rename(iid, old_p, new_p)
 
         btn_f = tk.Frame(win, bg=self.bg_card)
-        btn_f.grid(row=4, column=0, columnspan=2, pady=(8, 12))
+        btn_f.grid(row=4, column=0, columnspan=2, pady=(6, 12))
         self._make_btn(
             btn_f,
             "Anwenden",
@@ -3473,7 +3591,6 @@ class RobocopyWorkbench:
             active_bg=self.accent_primary_hover,
         ).pack(side="left", padx=(0, 8))
         self._make_btn(btn_f, "Abbrechen", win.destroy).pack(side="left")
-
     def _get_checked_or_selected_iids(self) -> tuple[str, ...]:
         checked = tuple(
             iid for iid in self.tree.get_children()
