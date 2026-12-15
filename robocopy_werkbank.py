@@ -727,9 +727,10 @@ class StopSignButton(tk.Canvas):
 
 class ModernProgressRow(tk.Frame):
     """
-    Moderner Fortschrittsbalken mit direkt dahinter liegendem Stopschild-Notschalter.
-    - Kopieren: sattes Wasserblau (#0284c7), nach Abschluss 3 Sekunden Grün (#16a34a)
-    - Löschen: Rot (#dc2626), nach Abschluss 3 Sekunden Schwarz (#000000)
+    Fortschrittsbalken mit Abbruch-Button:
+    - Grundfarbe Datei/Kopieren: Grün (#16a34a)
+    - Grundfarbe Löschen: Rot (#dc2626)
+    - Nach Abschluss für 3 Sekunden ein dickes "Färdsch!" über dem Balken
     """
 
     def __init__(
@@ -737,7 +738,7 @@ class ModernProgressRow(tk.Frame):
         parent: tk.Misc,
         stop_command,
         active_color: str,
-        done_color: str,
+        done_color: str | None = None,
         idle_text: str = "Bereit",
         bg: str = "#f8fafc",
     ):
@@ -750,7 +751,7 @@ class ModernProgressRow(tk.Frame):
             pady=6,
         )
         self.active_color = active_color
-        self.done_color = done_color
+        self.done_color = done_color or active_color
         self.idle_text = idle_text
         self._bg = bg
 
@@ -763,7 +764,7 @@ class ModernProgressRow(tk.Frame):
 
         self.canvas = tk.Canvas(
             self,
-            height=24,
+            height=26,
             bg="#e2e8f0",
             highlightthickness=0,
             bd=0,
@@ -771,11 +772,31 @@ class ModernProgressRow(tk.Frame):
         self.canvas.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.canvas.bind("<Configure>", lambda _e: self._draw())
 
-        self.stop_btn = StopSignButton(self, command=stop_command, size=34, bg=bg)
+        self.stop_btn = tk.Button(
+            self,
+            text="Abbruch",
+            command=stop_command,
+            state="disabled",
+            bg="#e2e8f0",
+            fg="#0f172a",
+            activebackground="#dc2626",
+            activeforeground="#ffffff",
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 8, "bold"),
+        )
         self.stop_btn.pack(side="right")
-        HoverInfoTooltip(self.stop_btn, "Notschalter (Stopp): Bricht den laufenden Vorgang sofort ab.")
 
         self._draw()
+
+    def _set_stop_enabled(self, enabled: bool):
+        if enabled:
+            self.stop_btn.configure(state="normal", bg="#dc2626", fg="#ffffff")
+        else:
+            self.stop_btn.configure(state="disabled", bg="#e2e8f0", fg="#64748b")
 
     def start(self, text: str = "Läuft...", determinate: bool = False):
         self._cancel_jobs()
@@ -783,7 +804,7 @@ class ModernProgressRow(tk.Frame):
         self._fraction = 0.0 if determinate else -1.0
         self._pulse_pos = 0.0
         self._status_text = text
-        self.stop_btn.set_enabled(True)
+        self._set_stop_enabled(True)
         self._draw()
         self._tick()
 
@@ -799,12 +820,12 @@ class ModernProgressRow(tk.Frame):
         self._status_text = text
         self._draw()
 
-    def finish(self, text: str = "Fertig", hold_ms: int = 3000):
+    def finish(self, text: str = "Färdsch!", hold_ms: int = 3000):
         self._cancel_jobs()
         self._mode = "done"
         self._fraction = 1.0
-        self._status_text = text
-        self.stop_btn.set_enabled(False)
+        self._status_text = "Färdsch!"
+        self._set_stop_enabled(False)
         self._draw()
         self._reset_job = self.after(hold_ms, self.reset)
 
@@ -813,7 +834,7 @@ class ModernProgressRow(tk.Frame):
         self._mode = "idle"
         self._fraction = 0.0
         self._status_text = self.idle_text
-        self.stop_btn.set_enabled(False)
+        self._set_stop_enabled(False)
         self._draw()
 
     def _cancel_jobs(self):
@@ -842,17 +863,14 @@ class ModernProgressRow(tk.Frame):
         c = self.canvas
         c.delete("all")
         w = max(int(c.winfo_width()), 40)
-        h = max(int(c.winfo_height()), 24)
+        h = max(int(c.winfo_height()), 26)
 
-        # Schiene
         c.create_rectangle(0, 0, w, h, fill="#e2e8f0", outline="#cbd5e1", width=1)
 
         if self._mode == "running":
             if self._fraction >= 0.0:
                 fill_w = max(2, int(w * self._fraction))
                 c.create_rectangle(1, 1, fill_w, h - 1, fill=self.active_color, outline="")
-                # Feiner Glanzstreifen oben für modernen Look
-                c.create_rectangle(1, 1, fill_w, max(2, h // 3), fill=self.active_color, outline="")
             else:
                 seg_w = max(56, int(w * 0.28))
                 x1 = int((self._pulse_pos - 0.32) * w)
@@ -861,20 +879,38 @@ class ModernProgressRow(tk.Frame):
                 cx2 = min(w - 1, x2)
                 if cx2 > cx1:
                     c.create_rectangle(cx1, 1, cx2, h - 1, fill=self.active_color, outline="")
-            txt_color = "#0f172a" if self._fraction >= 0.0 and self._fraction < 0.45 else "#ffffff"
+            c.create_text(
+                w / 2,
+                h / 2,
+                text=self._status_text,
+                fill="#0f172a",
+                font=("Segoe UI", 9, "bold"),
+            )
         elif self._mode == "done":
-            c.create_rectangle(1, 1, w - 1, h - 1, fill=self.done_color, outline="")
-            txt_color = "#ffffff"
+            c.create_rectangle(1, 1, w - 1, h - 1, fill=self.active_color, outline="")
+            # Dickes "Färdsch!" direkt über den Balken gelegt
+            c.create_text(
+                w / 2 + 1,
+                h / 2 + 1,
+                text="Färdsch!",
+                fill="#0f172a",
+                font=("Segoe UI", 12, "bold"),
+            )
+            c.create_text(
+                w / 2,
+                h / 2,
+                text="Färdsch!",
+                fill="#ffffff",
+                font=("Segoe UI", 12, "bold"),
+            )
         else:
-            txt_color = "#475569"
-
-        c.create_text(
-            w / 2,
-            h / 2,
-            text=self._status_text,
-            fill=txt_color,
-            font=("Segoe UI", 9, "bold"),
-        )
+            c.create_text(
+                w / 2,
+                h / 2,
+                text=self._status_text,
+                fill="#475569",
+                font=("Segoe UI", 9, "bold"),
+            )
 
 
 class RedZoneConfirmDialog(tk.Toplevel):
@@ -1158,7 +1194,7 @@ class RobocopyWorkbench:
         self.root = root
         self.root.title("CopyDings v1.0")
         self.root.geometry("1040x700")
-        self.root.minsize(780, 520)
+        self.root.minsize(820, 520)
         try:
             self._app_icon_img = tk.PhotoImage(data=APP_ICON_PNG_B64)
             self.root.iconphoto(True, self._app_icon_img)
@@ -1421,117 +1457,24 @@ class RobocopyWorkbench:
         shell = tk.Frame(self.root, bg=self.bg_app)
         shell.pack(fill="both", expand=True, padx=10, pady=10)
 
-        # Zentrale Kopfzeile: Admin-Haken + Zugangsdaten (nur Sitzung, beim Beenden gelöscht)
-        header_card = tk.Frame(
+        # Obere Leiste: links die Tab-Buttons (hochgezogen), rechts die kompakte Admin-Maske
+        top_nav_card = tk.Frame(
             shell,
             bg=self.bg_card,
             highlightbackground=self.border_subtle,
             highlightthickness=1,
-            padx=10,
-            pady=6,
+            padx=8,
+            pady=4,
         )
-        header_card.pack(fill="x", pady=(0, 8))
+        top_nav_card.pack(fill="x", pady=(0, 8))
 
-        tk.Checkbutton(
-            header_card,
-            text="Admin",
-            variable=self.admin_enabled_var,
-            command=self._toggle_admin_fields,
-            bg=self.bg_card,
-            fg="#991b1b",
-            activebackground=self.bg_card,
-            activeforeground="#991b1b",
-            selectcolor=self.bg_input,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-        ).pack(side="left", padx=(0, 10))
-
-        self._admin_controls_frame = tk.Frame(header_card, bg=self.bg_card)
-        self._admin_controls_frame.pack(side="left", fill="x", expand=True)
-
-        tk.Label(
-            self._admin_controls_frame,
-            text="Benutzer:",
-            bg=self.bg_card,
-            fg=self.fg_text,
-            font=("Segoe UI", 9),
-        ).pack(side="left", padx=(0, 4))
-
-        self.entry_admin_user = tk.Entry(
-            self._admin_controls_frame,
-            textvariable=self.admin_user_var,
-            width=18,
-            bg=self.bg_input,
-            fg=self.fg_text,
-            relief="solid",
-            bd=1,
-            font=("Segoe UI", 9),
-        )
-        self.entry_admin_user.pack(side="left", padx=(0, 8), ipady=2)
-
-        tk.Label(
-            self._admin_controls_frame,
-            text="Passwort:",
-            bg=self.bg_card,
-            fg=self.fg_text,
-            font=("Segoe UI", 9),
-        ).pack(side="left", padx=(0, 4))
-
-        self.entry_admin_pass = tk.Entry(
-            self._admin_controls_frame,
-            textvariable=self.admin_pass_var,
-            show="*",
-            width=18,
-            bg=self.bg_input,
-            fg=self.fg_text,
-            relief="solid",
-            bd=1,
-            font=("Segoe UI", 9),
-        )
-        self.entry_admin_pass.pack(side="left", padx=(0, 4), ipady=2)
-
-        self.btn_eye_pass = tk.Button(
-            self._admin_controls_frame,
-            text="👁",
-            command=self._toggle_password_visibility,
-            bg="#e2e8f0",
-            fg="#0f172a",
-            activebackground="#cbd5e1",
-            relief="flat",
-            bd=0,
-            padx=7,
-            pady=2,
-            cursor="hand2",
-            font=("Segoe UI", 9),
-        )
-        self.btn_eye_pass.pack(side="left", padx=(0, 8))
-
-        self.btn_apply_admin = self._make_btn(
-            self._admin_controls_frame,
-            "Admin anwenden",
-            self.apply_admin_elevation,
-            bg=self.accent_danger,
-            fg="#ffffff",
-            active_bg=self.accent_danger_hover,
-        )
-        self.btn_apply_admin.pack(side="left", padx=(0, 8))
-
-        self.lbl_admin_status = tk.Label(
-            self._admin_controls_frame,
-            text="Nur Sitzung (wird beim Beenden gelöscht)",
-            bg=self.bg_card,
-            fg=self.fg_muted,
-            font=("Segoe UI", 8),
-        )
-        self.lbl_admin_status.pack(side="left")
-
-        tab_bar = tk.Frame(shell, bg=self.bg_app)
-        tab_bar.pack(fill="x")
+        tab_bar = tk.Frame(top_nav_card, bg=self.bg_card)
+        tab_bar.pack(side="left", anchor="w")
 
         self._tab_buttons: dict[str, tk.Button] = {}
 
         def make_tab_btn(key: str, label: str, is_red: bool = False):
-            wrap = tk.Frame(tab_bar, bg="#dc2626" if is_red else self.bg_app)
+            wrap = tk.Frame(tab_bar, bg="#dc2626" if is_red else self.bg_card)
             wrap.pack(side="left", padx=(0, 3))
             if is_red:
                 tk.Frame(wrap, bg="#ffffff", height=2).pack(fill="x")
@@ -1545,8 +1488,8 @@ class RobocopyWorkbench:
                 activeforeground="#ffffff" if is_red else "#0f172a",
                 relief="flat",
                 bd=0,
-                padx=14,
-                pady=7,
+                padx=11,
+                pady=5,
                 cursor="hand2",
                 font=("Segoe UI", 9, "bold"),
             )
@@ -1556,6 +1499,109 @@ class RobocopyWorkbench:
         make_tab_btn("robocopy", "KopierDings", is_red=False)
         make_tab_btn("explorer", "DateiDings", is_red=False)
         make_tab_btn("nuke", "Hardcore-LöschDings", is_red=True)
+
+        # Kompakte, rechtsbündige Admin-Maske (mind. ~5 cm / ~190 px Puffer über root.minsize)
+        admin_panel = tk.Frame(top_nav_card, bg=self.bg_card)
+        admin_panel.pack(side="right", anchor="e")
+
+        tk.Checkbutton(
+            admin_panel,
+            text="Admin",
+            variable=self.admin_enabled_var,
+            command=self._toggle_admin_fields,
+            bg=self.bg_card,
+            fg="#991b1b",
+            activebackground=self.bg_card,
+            activeforeground="#991b1b",
+            selectcolor=self.bg_input,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        ).pack(side="left", padx=(0, 4))
+
+        self._admin_controls_frame = tk.Frame(admin_panel, bg=self.bg_card)
+        self._admin_controls_frame.pack(side="left")
+
+        tk.Label(
+            self._admin_controls_frame,
+            text="User:",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 2))
+
+        self.entry_admin_user = tk.Entry(
+            self._admin_controls_frame,
+            textvariable=self.admin_user_var,
+            width=11,
+            bg=self.bg_input,
+            fg=self.fg_text,
+            relief="solid",
+            bd=1,
+            font=("Segoe UI", 8),
+        )
+        self.entry_admin_user.pack(side="left", padx=(0, 4), ipady=1)
+
+        tk.Label(
+            self._admin_controls_frame,
+            text="Pwd:",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 2))
+
+        self.entry_admin_pass = tk.Entry(
+            self._admin_controls_frame,
+            textvariable=self.admin_pass_var,
+            show="*",
+            width=11,
+            bg=self.bg_input,
+            fg=self.fg_text,
+            relief="solid",
+            bd=1,
+            font=("Segoe UI", 8),
+        )
+        self.entry_admin_pass.pack(side="left", padx=(0, 3), ipady=1)
+
+        self.btn_eye_pass = tk.Button(
+            self._admin_controls_frame,
+            text="👁",
+            command=self._toggle_password_visibility,
+            bg="#e2e8f0",
+            fg="#0f172a",
+            activebackground="#cbd5e1",
+            relief="flat",
+            bd=0,
+            padx=5,
+            pady=1,
+            cursor="hand2",
+            font=("Segoe UI", 8),
+        )
+        self.btn_eye_pass.pack(side="left", padx=(0, 4))
+
+        self.btn_apply_admin = tk.Button(
+            self._admin_controls_frame,
+            text="OK",
+            command=self.apply_admin_elevation,
+            bg=self.accent_danger,
+            fg="#ffffff",
+            activebackground=self.accent_danger_hover,
+            activeforeground="#ffffff",
+            relief="flat",
+            bd=0,
+            padx=8,
+            pady=2,
+            cursor="hand2",
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.btn_apply_admin.pack(side="left")
+
+        self.lbl_admin_status = tk.Label(
+            self._admin_controls_frame,
+            text="",
+            bg=self.bg_card,
+            fg=self.fg_muted,
+            font=("Segoe UI", 8),
+        )
 
         self._tab_host = tk.Frame(shell, bg=self.bg_app)
         self._tab_host.pack(fill="both", expand=True)
@@ -1939,7 +1985,7 @@ class RobocopyWorkbench:
         self.copy_progress = ModernProgressRow(
             parent,
             stop_command=self.cancel_robocopy,
-            active_color="#0284c7",
+            active_color="#16a34a",
             done_color="#16a34a",
             idle_text="Kopierstatus: Bereit",
             bg=self.bg_card,
@@ -2194,6 +2240,15 @@ class RobocopyWorkbench:
             return
         effective_target, prep_note = prep
 
+        if self.opt_create_var.get() and os.path.isdir(source) and not self.opt_l_var.get():
+            depth_val = 0
+            try:
+                depth_val = max(0, int(str(self.tree_depth_var.get()).strip() or "0"))
+            except Exception:
+                depth_val = 0
+            self._run_tree_create_worker(source, effective_target, depth_val, prep_note)
+            return
+
         cmd = self.build_robocopy_cmd(source, effective_target)
         self.cancel_requested = False
         self.btn_run.configure(state="disabled")
@@ -2217,6 +2272,75 @@ class RobocopyWorkbench:
             args=(cmd,),
             daemon=True,
         )
+        self.worker_thread.start()
+
+    def _run_tree_create_worker(self, source: str, target: str, max_depth: int, prep_note: str):
+        if self.worker_thread and self.worker_thread.is_alive():
+            messagebox.showinfo("Läuft bereits", "Ein Kopier-Vorgang läuft gerade.")
+            return
+
+        self.cancel_requested = False
+        self.btn_run.configure(state="disabled")
+        self.btn_cancel.configure(state="normal")
+
+        depth_label = "alle Ebenen" if max_depth == 0 else f"Tiefe {max_depth} ab Quelle"
+        self.last_run_meta = {
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "source": source,
+            "target": target,
+            "prep_note": prep_note,
+            "command": f"Baumstruktur ({depth_label}) -> {target}",
+            "exit_code": 0,
+            "cancelled": False,
+        }
+
+        self.append_log(f"\n--- Starte Baumstruktur ({depth_label}): '{source}' -> '{target}' ---\n")
+        self.copy_progress.start("Lege Ordnerstruktur an...", determinate=False)
+
+        def _worker():
+            created_dirs = 0
+            skipped_dirs = 0
+            code = 0
+            norm_src = os.path.normpath(source)
+            norm_tgt = os.path.normpath(target)
+            try:
+                with self._admin_ctx():
+                    os.makedirs(norm_tgt, exist_ok=True)
+                    base_depth = norm_src.rstrip(os.sep).count(os.sep)
+                    for r_dir, dirs, _files in os.walk(norm_src):
+                        if self.cancel_requested:
+                            code = -9
+                            break
+                        cur_depth = os.path.normpath(r_dir).rstrip(os.sep).count(os.sep) - base_depth
+                        if max_depth > 0 and cur_depth >= max_depth:
+                            dirs[:] = []
+                            continue
+                        rel = os.path.relpath(r_dir, norm_src)
+                        for d_name in sorted(dirs, key=lambda s: s.lower()):
+                            if self.cancel_requested:
+                                code = -9
+                                break
+                            dst_dir = os.path.join(norm_tgt, d_name) if rel == "." else os.path.join(norm_tgt, rel, d_name)
+                            try:
+                                if not os.path.exists(dst_dir):
+                                    os.makedirs(dst_dir, exist_ok=True)
+                                    created_dirs += 1
+                                    self.root.after(0, self.append_log, f"Neues Verz.       {dst_dir}\n")
+                            except Exception as exc:
+                                skipped_dirs += 1
+                                if code == 0:
+                                    code = 8
+                                self.root.after(0, self.append_log, f"[Hinweis/Rechte] '{dst_dir}': {exc}\n")
+                        if code == -9:
+                            break
+            except Exception as exc:
+                code = 16
+                self.root.after(0, self.append_log, f"\n[Fehler beim Anlegen der Baumstruktur] {exc}\n")
+            finally:
+                self.root.after(0, self.append_log, f"Zusammenfassung: {created_dirs} Ordner angelegt, {skipped_dirs} übersprungen.\n")
+                self.root.after(0, self._on_robocopy_finished, code)
+
+        self.worker_thread = threading.Thread(target=_worker, daemon=True)
         self.worker_thread.start()
 
     def _robocopy_worker(self, cmd: list[str]):
@@ -3523,7 +3647,7 @@ class RobocopyWorkbench:
             parent,
             stop_command=self.cancel_nuke_delete,
             active_color="#dc2626",
-            done_color="#000000",
+            done_color="#dc2626",
             idle_text="Löschstatus: Bereit",
             bg=self.bg_card,
         )
@@ -3652,8 +3776,6 @@ class RobocopyWorkbench:
 
     def execute_nuke_delete(self):
         if getattr(self, "_nuke_worker_running", False):
-            return
-        if not self._confirm_hardcore_action():
             return
         targets = [rec["path"] for rec in self.nuke_items.values() if rec["checked"]]
         if not targets:
