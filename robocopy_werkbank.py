@@ -2827,7 +2827,7 @@ class RobocopyWorkbench:
             row_b,
             text="Backup-Name\n(<Name>_TTMMJJJJ_HHMM.zip)",
             variable=self.backup_files_var,
-            command=lambda: self.save_config(show_info=False),
+            command=self._on_backup_checkbox_toggled,
             bg=self.bg_card,
             fg=self.fg_text,
             selectcolor=self.bg_input,
@@ -3444,42 +3444,51 @@ class RobocopyWorkbench:
             return checked
         return self.tree.selection()
 
-    def zip_selected_items(self):
+    def _build_default_backup_zip_name(self, first_rec: dict) -> str:
+        first_base = os.path.basename(os.path.normpath(first_rec["path"]))
+        if first_rec["is_dir"]:
+            stem_name = first_base
+        else:
+            stem_name = os.path.splitext(first_base)[0] or first_base
+        ts_tag = datetime.now().strftime("%d%m%Y_%H%M")
+        return f"{stem_name}_{ts_tag}.zip"
+
+    def _run_backup_with_save_dialog(self, sel: tuple[str, ...]):
+        first_rec = self.entries_by_iid.get(sel[0])
+        if not first_rec:
+            return
+        suggested_name = self._build_default_backup_zip_name(first_rec)
+        init_dir = self.explorer_dir_var.get().strip() or os.path.dirname(first_rec["path"])
+        out_zip = filedialog.asksaveasfilename(
+            title="Backup speichern unter",
+            defaultextension=".zip",
+            initialdir=init_dir if os.path.isdir(init_dir) else None,
+            initialfile=suggested_name,
+            filetypes=[("ZIP-Archiv", "*.zip"), ("Alle Dateien", "*.*")],
+            parent=self.root,
+        )
+        if not out_zip:
+            return
+        if not out_zip.lower().endswith(".zip"):
+            out_zip += ".zip"
+        self._write_zip_from_iids(sel, out_zip)
+
+    def _on_backup_checkbox_toggled(self):
+        self.save_config(show_info=False)
+        if not self.backup_files_var.get():
+            return
         sel = self._get_checked_or_selected_iids()
         if not sel:
-            messagebox.showinfo("Nichts markiert", "Bitte zuerst Ordner oder Dateien anhaken oder markieren.")
-            return
-
-        if self.backup_files_var.get():
-            first_rec = self.entries_by_iid.get(sel[0])
-            if not first_rec:
-                return
-            first_base = os.path.basename(os.path.normpath(first_rec["path"]))
-            # Bei Dateien Endung entfernen; bei Ordnern Namen ohne Endung verwenden
-            if first_rec["is_dir"]:
-                stem_name = first_base
-            else:
-                stem_name = os.path.splitext(first_base)[0] or first_base
-            ts_tag = datetime.now().strftime("%d%m%Y_%H%M")
-            zip_name = f"{stem_name}_{ts_tag}.zip"
-        else:
-            zip_name = simpledialog.askstring(
-                "ZIP-Paketname",
-                "Wie soll das ZIP-Archiv heißen (ohne oder mit .zip)?",
+            messagebox.showinfo(
+                "Backup-Option aktiv",
+                "Bitte zuerst eine Datei oder einen Ordner anhaken oder markieren – "
+                "dann öffnet sich direkt der Speicherort-Dialog für das Backup.",
                 parent=self.root,
             )
-            if not zip_name:
-                return
+            return
+        self._run_backup_with_save_dialog(sel)
 
-            zip_name = zip_name.strip()
-            if not zip_name.lower().endswith(".zip"):
-                zip_name += ".zip"
-
-        base_dir = self.explorer_dir_var.get().strip() or os.path.dirname(
-            self.entries_by_iid[sel[0]]["path"]
-        )
-        out_zip = os.path.join(base_dir, zip_name)
-
+    def _write_zip_from_iids(self, sel: tuple[str, ...], out_zip: str):
         try:
             with self._admin_ctx(), pyzipfile.ZipFile(out_zip, "w", compression=pyzipfile.ZIP_DEFLATED) as zf:
                 for iid in sel:
@@ -3500,10 +3509,40 @@ class RobocopyWorkbench:
             if self.unblock_var.get():
                 unblock_file_zone_identifier(out_zip)
 
-            messagebox.showinfo("ZIP erstellt", f"Archiv erstellt:\n{out_zip}")
+            self.append_log(f"[Backup] Archiv gespeichert unter: {out_zip}\n")
+            messagebox.showinfo("Backup erstellt", f"Backup gespeichert unter:\n{out_zip}")
             self.refresh_explorer_list()
         except Exception as exc:
-            messagebox.showerror("ZIP-Fehler", f"Konnte ZIP nicht erstellen:\n{exc}")
+            messagebox.showerror("Backup-Fehler", f"Konnte Backup nicht erstellen:\n{exc}")
+
+    def zip_selected_items(self):
+        sel = self._get_checked_or_selected_iids()
+        if not sel:
+            messagebox.showinfo("Nichts markiert", "Bitte zuerst Ordner oder Dateien anhaken oder markieren.")
+            return
+
+        if self.backup_files_var.get():
+            self._run_backup_with_save_dialog(sel)
+            return
+
+        zip_name = simpledialog.askstring(
+            "ZIP-Paketname",
+            "Wie soll das ZIP-Archiv heißen (ohne oder mit .zip)?",
+            parent=self.root,
+        )
+        if not zip_name:
+            return
+
+        zip_name = zip_name.strip()
+        if not zip_name.lower().endswith(".zip"):
+            zip_name += ".zip"
+
+        base_dir = self.explorer_dir_var.get().strip() or os.path.dirname(
+            self.entries_by_iid[sel[0]]["path"]
+        )
+        out_zip = os.path.join(base_dir, zip_name)
+
+        self._write_zip_from_iids(sel, out_zip)
 
     def choose_unzip_popup(self):
         """Entscheider für ZIP-Entpacken: 'Schnell hier' oder 'Verzeichnis'."""
@@ -4037,6 +4076,46 @@ class RobocopyWorkbench:
         )
         self.btn_hardcore_delete.pack(side="right")
 
+        btn_clean_temp = tk.Button(
+            ctrl,
+            text="🧹",
+            command=self.clean_temp_dirs_no_prompt,
+            width=3,
+            height=1,
+            bg="#fef08a",
+            fg="#0f172a",
+            activebackground="#fde047",
+            activeforeground="#0f172a",
+            relief="flat",
+            bd=0,
+            padx=4,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 11, "bold"),
+        )
+        btn_clean_temp.pack(side="right", padx=(0, 6))
+        HoverInfoTooltip(btn_clean_temp, "Temp-Müll wegfegen (ohne Rückfrage): Leert Temp-Verzeichnisse.")
+
+        btn_empty_bin = tk.Button(
+            ctrl,
+            text="🗑️🔥",
+            command=self.empty_recycle_bin_no_prompt,
+            width=4,
+            height=1,
+            bg="#450a0a",
+            fg="#ffffff",
+            activebackground="#000000",
+            activeforeground="#ffffff",
+            relief="flat",
+            bd=0,
+            padx=4,
+            pady=4,
+            cursor="hand2",
+            font=("Segoe UI", 10, "bold"),
+        )
+        btn_empty_bin.pack(side="right", padx=(0, 6))
+        HoverInfoTooltip(btn_empty_bin, "Papierkorb gnadenlos leeren (ohne Rückfrage) – keine Gnade für Altlasten!")
+
         self.delete_progress = ModernProgressRow(
             parent,
             stop_command=self.cancel_nuke_delete,
@@ -4167,6 +4246,63 @@ class RobocopyWorkbench:
         self._nuke_cancel_requested = True
         self.delete_progress.set_status("Abbruch wird ausgeführt...")
         self.append_log("[Hardcore-Löschen] Not-Abbruch über Stopschild angefordert.\n")
+
+    def empty_recycle_bin_no_prompt(self):
+        """Leert den Windows-Papierkorb sofort ohne jegliche Rückfrage."""
+        if os.name == "nt":
+            try:
+                # SHEmptyRecycleBinW(hwnd, pszRootPath, dwFlags)
+                # SHERB_NOCONFIRMATION = 0x1, SHERB_NOPROGRESSUI = 0x2, SHERB_NOSOUND = 0x4
+                with self._admin_ctx():
+                    ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, 0x1 | 0x2 | 0x4)
+                self.append_log("[Papierkorb] Ohne Rückfrage geleert.\n")
+                self.delete_progress.finish("Färdsch!", hold_ms=3000)
+            except Exception as exc:
+                self.append_log(f"[Papierkorb] Hinweis beim Leeren: {exc}\n")
+        self.refresh_nuke_list()
+        self.refresh_explorer_list()
+
+    def clean_temp_dirs_no_prompt(self):
+        """Befreit Temp-Verzeichnisse sofort von nicht mehr benötigten Dateien ohne Rückfrage."""
+        import tempfile
+
+        candidates = [
+            tempfile.gettempdir(),
+            os.environ.get("TEMP", ""),
+            os.environ.get("TMP", ""),
+        ]
+        if os.name == "nt" and os.environ.get("SystemRoot"):
+            candidates.append(os.path.join(os.environ["SystemRoot"], "Temp"))
+
+        seen: set[str] = set()
+        removed_count = 0
+        with self._admin_ctx():
+            for raw_d in candidates:
+                if not raw_d:
+                    continue
+                nd = os.path.normcase(os.path.abspath(raw_d))
+                if nd in seen or not os.path.isdir(nd):
+                    continue
+                seen.add(nd)
+                try:
+                    for entry in os.listdir(nd):
+                        fp = os.path.join(nd, entry)
+                        try:
+                            if os.path.isdir(fp) and not os.path.islink(fp):
+                                shutil.rmtree(fp, ignore_errors=True)
+                                removed_count += 1
+                            else:
+                                os.remove(fp)
+                                removed_count += 1
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+        self.append_log(f"[Temp-Putz] {removed_count} Temp-Eintrag/-Einträge ohne Rückfrage entfernt.\n")
+        self.delete_progress.finish("Färdsch!", hold_ms=3000)
+        self.refresh_nuke_list()
+        self.refresh_explorer_list()
 
     def execute_nuke_delete(self):
         if getattr(self, "_nuke_worker_running", False):
