@@ -1,32 +1,21 @@
-name: Build Windows EXE
+name: Build CopyDings EXE
 
 on:
   push:
     branches: [ "main", "master" ]
-    tags: [ "v*" ]
   workflow_dispatch:
 
 jobs:
-  build-exe:
+  build-windows:
     runs-on: windows-latest
-
     steps:
-      - name: Repository auschecken
-        uses: actions/checkout@v4
-
-      - name: Python einrichten
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Abhängigkeiten installieren
-        run: python -m pip install --upgrade pip pyinstaller reportlab
-
-      - name: Single-File EXE bauen
-        run: pyinstaller --onefile --windowed --clean --name CopyDings robocopy_werkbank.py
-
-      - name: EXE als Artifact hochladen
-        uses: actions/upload-artifact@v4
+      - run: python -m pip install --upgrade pip pyinstaller reportlab
+      - run: python -m PyInstaller --onefile --windowed --clean --icon=copydings.ico --name CopyDings robocopy_werkbank.py
+      - uses: actions/upload-artifact@v4
         with:
-          name: CopyDings-v1.0-exe
+          name: CopyDings-Windows-EXE
           path: dist/CopyDings.exe
