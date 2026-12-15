@@ -1,0 +1,3518 @@
+import json
+import os
+import re
+import ctypes
+from ctypes import wintypes
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from datetime import datetime
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
+import zipfile as pyzipfile
+
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import mm
+from reportlab.platypus import Paragraph, Preformatted, SimpleDocTemplate, Spacer, Table, TableStyle
+
+
+def get_app_dir() -> str:
+    """Verzeichnis der EXE (PyInstaller) oder des Skripts ermitteln."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+REG_PATH = r"Software\CopyDings"
+REG_VALUE = "ConfigJson"
+
+
+def split_name_and_ext(filename: str, is_dir: bool) -> tuple[str, str]:
+    """Trennt Namen und Endung für die 2-Spalten-Ansicht (inkl. Dotfiles wie .gitignore)."""
+    if is_dir:
+        return filename, ""
+    if filename.startswith(".") and filename.count(".") == 1:
+        # Dotfile wie .gitignore -> Name leer, Endung gitignore (wie gewünscht)
+        return "", filename[1:]
+    base, ext = os.path.splitext(filename)
+    if ext.startswith("."):
+        ext = ext[1:]
+    return base, ext
+
+
+def join_name_and_ext(name: str, ext: str, is_dir: bool) -> str:
+    """Fügt Name und Endung wieder zusammen."""
+    name = name.strip()
+    ext = ext.strip().lstrip(".")
+    if is_dir:
+        return name
+    if not ext:
+        return name
+    return f"{name}.{ext}"
+
+
+def make_unique_alt_path(target_path: str) -> str:
+    """Erzeugt Pfad für *_alt (bzw. *_alt_2, *_alt_3 ...), falls *_alt bereits existiert."""
+    parent = os.path.dirname(target_path)
+    base = os.path.basename(target_path)
+    if os.path.isdir(target_path):
+        candidate = os.path.join(parent, f"{base}_alt")
+        idx = 2
+        while os.path.exists(candidate):
+            candidate = os.path.join(parent, f"{base}_alt_{idx}")
+            idx += 1
+        return candidate
+
+    stem, ext = os.path.splitext(base)
+    candidate = os.path.join(parent, f"{stem}_alt{ext}")
+    idx = 2
+    while os.path.exists(candidate):
+        candidate = os.path.join(parent, f"{stem}_alt_{idx}{ext}")
+        idx += 1
+    return candidate
+
+
+def unblock_file_zone_identifier(path: str) -> tuple[bool, str]:
+    """Entfernt den NTFS Zone.Identifier Stream ('Zulassen')."""
+    if os.name != "nt" or not os.path.isfile(path):
+        return True, "OK"
+    zone_stream = f"{path}:Zone.Identifier"
+    try:
+        if os.path.exists(zone_stream):
+            os.remove(zone_stream)
+        return True, "Freigegeben"
+    except PermissionError:
+        return False, "Zugriff verweigert"
+    except Exception as exc:
+        return False, str(exc)
+
+
+
+
+def has_zone_identifier(path: str) -> bool:
+    """Prüft, ob die Datei den NTFS Zone.Identifier Stream ('Zulassen'-Schutz) besitzt."""
+    if os.name != "nt" or not os.path.isfile(path):
+        return False
+    try:
+        return os.path.exists(f"{path}:Zone.Identifier")
+    except Exception:
+        return False
+
+
+def requires_admin_to_modify(path: str) -> bool:
+    """Prüft heuristisch, ob für Ändern/Löschen Admin-Rechte erforderlich sind."""
+    try:
+        if os.name == "nt":
+            norm_p = os.path.normcase(os.path.abspath(path))
+            for env_key in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+                base = os.environ.get(env_key, "")
+                if base:
+                    norm_b = os.path.normcase(os.path.abspath(base))
+                    if norm_p == norm_b or norm_p.startswith(norm_b + os.sep):
+                        return True
+        if os.path.isdir(path):
+            return not os.access(path, os.W_OK | os.X_OK)
+        parent = os.path.dirname(os.path.abspath(path))
+        if not os.access(path, os.W_OK) or not os.access(parent, os.W_OK):
+            return True
+        # Kurzer Schreib-Probeöffner ohne Inhalt zu verändern
+        with open(path, "r+b"):
+            pass
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    except Exception:
+        return False
+
+
+def is_archive_flag_set(path: str) -> bool:
+    """
+    Prüft das Windows-Archiv-Attribut (FILE_ATTRIBUTE_ARCHIVE = 0x20).
+    Ist das Flag gesetzt, wurde die Datei seit Erstellung/Änderung noch nicht gesichert.
+    """
+    if os.path.isdir(path):
+        return False
+    if os.name == "nt":
+        try:
+            attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
+            if attrs != 0xFFFFFFFF:
+                return bool(attrs & 0x20)
+        except Exception:
+            return False
+    return False
+
+
+def compute_ampel_status(path: str, is_dir: bool) -> tuple[str, str]:
+    """
+    Liefert (status_key, symbol) für die Ampel-Spalte:
+    - rot: nur mit Admin veränder-/löschbar
+    - gelb: Datei muss 'zugelassen' werden (Zone.Identifier vorhanden)
+    - halb: Datei wurde noch nie gesichert (Archiv-Flag gesetzt)
+    - gruen: nichts davon trifft zu
+    """
+    if requires_admin_to_modify(path):
+        return "rot", "🔴"
+    if not is_dir and has_zone_identifier(path):
+        return "gelb", "🟡"
+    if not is_dir and is_archive_flag_set(path):
+        return "halb", "🟢🔵"
+    return "gruen", "🟢"
+
+
+def analyze_robocopy_failure(exit_code: int, log_text: str) -> list[dict]:
+    """Erkennt typische Fehler und Exit-Codes und liefert verständliche Hinweise."""
+    findings: list[dict] = []
+    seen_codes: set[str] = set()
+
+    def add(code_key: str, title: str, summary: str, causes: str, fixes: str):
+        if code_key not in seen_codes:
+            seen_codes.add(code_key)
+            findings.append(
+                {
+                    "code": code_key,
+                    "title": title,
+                    "summary": summary,
+                    "causes": causes,
+                    "fixes": fixes,
+                }
+            )
+
+    if "0x00000005" in log_text or "FEHLER 5" in log_text or "Access is denied" in log_text:
+        add(
+            "ERROR_5",
+            "Zugriff verweigert (Win32 Fehler 5 / 0x00000005)",
+            "Windows oder das Zielsystem verweigert das Lesen, Überschreiben oder Löschen einer Datei/eines Ordners.",
+            "Datei wird gerade von einem Programm oder Benutzer gesperrt, fehlende NTFS-/SMB-Berechtigungen oder Virenscanner/Endpoint-Schutz blockiert den Zugriff.",
+            "Laufende Programme/Prozesse beenden, SMB-/Ordnerrechte prüfen, den Schutzverlauf des Virenscanners kontrollieren oder 'Bei Fehlern nicht warten (/R:0 /W:0)' nutzen.",
+        )
+
+    if "0x00000020" in log_text or "FEHLER 32" in log_text or "sharing violation" in log_text.lower():
+        add(
+            "ERROR_32",
+            "Freigabeverletzung / Datei in Verwendung (Win32 Fehler 32)",
+            "Eine andere Anwendung hat die Datei exklusiv geöffnet und blockiert den Schreib- oder Änderungszugriff.",
+            "Offene Dokumente, laufende EXE/DLL-Dateien, Datenbank-Locks oder ein aktiver Indexer/Scanner.",
+            "Zugreifende Anwendung schließen bzw. Dienst kurz anhalten und den Lauf erneut starten.",
+        )
+
+    if "0x00000035" in log_text or "FEHLER 53" in log_text or "network path was not found" in log_text.lower():
+        add(
+            "ERROR_53",
+            "Netzwerkpfad nicht gefunden (Win32 Fehler 53)",
+            "Der Ziel- oder Quell-Netzwerkpfad ist unter diesem Namen/Laufwerk nicht erreichbar.",
+            "Netzlaufwerk nicht verbunden, VPN/Netzwerk unterbrochen, Tippfehler im UNC-/Laufwerkspfad oder Zielhost offline.",
+            "Pfad im Explorer prüfen, Netzwerkverbindung/Freigabe testen oder ggf. direkt den UNC-Pfad (\\Server\Freigabe) eintragen.",
+        )
+
+    if "0x00000070" in log_text or "FEHLER 112" in log_text:
+        add(
+            "ERROR_112",
+            "Nicht genügend Speicherplatz auf dem Datenträger (Win32 Fehler 112)",
+            "Auf dem Ziellaufwerk oder der Ziel-Freigabe ist zu wenig freier Speicherplatz vorhanden.",
+            "Zielplatte voll, Quota-Limit erreicht oder große Datenmengen mit /MIR bzw. *_alt-Kopie belegen doppelten Platz.",
+            "Freien Speicherplatz auf dem Ziel prüfen, alte *_alt-Stände aufräumen oder ein anderes Ziel wählen.",
+        )
+
+    if "Maximale Anzahl von Wiederholungsversuchen" in log_text or "Retry limit exceeded" in log_text.lower():
+        add(
+            "RETRY_LIMIT",
+            "Maximale Wiederholungsversuche überschritten",
+            "Robocopy hat bei problematischen Elementen alle eingestellten Wiederholungen ohne Erfolg ausgeschöpft.",
+            "Dauerhafte Dateisperre, instabile Netzwerkverbindung oder wiederholte Zugriffs-/Rechtefehler.",
+            "Im Log die betroffene Datei direkt vor der Meldung prüfen, Ursache beheben und bei Bedarf /R:1 /W:1 oder /R:0 /W:0 einsetzen.",
+        )
+
+    if exit_code >= 8:
+        add(
+            f"EXIT_{exit_code}",
+            f"Kopier-Fehlerstatus (Exit-Code {exit_code})",
+            f"Der Kopiervorgang meldet mit Exit-Code {exit_code} (alles ab 8 bedeutet, dass mindestens ein Fehler bzw. fehlgeschlagener Kopiervorgang aufgetreten ist).",
+            "Ein oder mehrere Dateien oder Verzeichnisse konnten nicht vollständig kopiert, überschrieben oder gespiegelt werden.",
+            "Im Protokoll nach 'FEHLER' oder 'ERROR' suchen, betroffene Pfade gezielt prüfen und danach einen Kontrolllauf (ggf. mit Probelauf /L) starten.",
+        )
+
+    return findings
+
+
+
+
+
+
+def _split_domain_user(raw_user: str) -> tuple[str | None, str]:
+    r"""Trennt DOMAIN\user oder user@domain sauber für LogonUserW / CreateProcessWithLogonW."""
+    raw_user = raw_user.strip()
+    if "\\" in raw_user:
+        dom, usr = raw_user.split("\\", 1)
+        return (dom.strip() or "."), usr.strip()
+    if "@" in raw_user:
+        return None, raw_user
+    return ".", raw_user
+
+
+class AdminImpersonationContext:
+    """
+    Wechselt für den aktuellen Thread temporär in den Sicherheitskontext der im Kopf
+    hinterlegten Admin-Zugangsdaten (LogonUserW + ImpersonateLoggedOnUser), damit auch in
+    einer normalen Benutzer-Sitzung lokale Schreib-, Umbenenn-, Pack- und Löschvorgänge
+    ohne UAC-Rückfrage direkt unter diesem Konto laufen.
+    """
+
+    LOGON32_LOGON_INTERACTIVE = 2
+    LOGON32_LOGON_NEW_CREDENTIALS = 9
+    LOGON32_PROVIDER_DEFAULT = 0
+
+    def __init__(self, enabled: bool, user: str, password: str):
+        self.enabled = bool(enabled and os.name == "nt" and user.strip() and password)
+        self.user = user.strip()
+        self.password = password
+        self._token = wintypes.HANDLE()
+        self._impersonated = False
+
+    def __enter__(self):
+        if not self.enabled:
+            return self
+        domain, username = _split_domain_user(self.user)
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        ok = advapi32.LogonUserW(
+            username,
+            domain,
+            self.password,
+            self.LOGON32_LOGON_INTERACTIVE,
+            self.LOGON32_PROVIDER_DEFAULT,
+            ctypes.byref(self._token),
+        )
+        if not ok:
+            ok = advapi32.LogonUserW(
+                username,
+                domain,
+                self.password,
+                self.LOGON32_LOGON_NEW_CREDENTIALS,
+                self.LOGON32_PROVIDER_DEFAULT,
+                ctypes.byref(self._token),
+            )
+        if ok and self._token:
+            if advapi32.ImpersonateLoggedOnUser(self._token):
+                self._impersonated = True
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb):
+        if self._impersonated:
+            try:
+                ctypes.WinDLL("advapi32", use_last_error=True).RevertToSelf()
+            except Exception:
+                pass
+            self._impersonated = False
+        if self._token:
+            try:
+                ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(self._token)
+            except Exception:
+                pass
+            self._token = wintypes.HANDLE()
+
+
+def run_process_with_admin_logon(
+    cmd: list[str],
+    user: str,
+    password: str,
+    stdout_pipe: bool = False,
+) -> subprocess.Popen:
+    """
+    Startet unter Windows einen Kindprozess (z. B. Kopiervorgang) direkt mit den
+    hinterlegten Admin-Zugangsdaten über CreateProcessWithLogonW (ohne UAC-Dialog).
+    """
+    if os.name != "nt" or not user.strip() or not password:
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        return subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE if stdout_pipe else subprocess.DEVNULL,
+            stderr=subprocess.STDOUT if stdout_pipe else subprocess.DEVNULL,
+            text=stdout_pipe,
+            encoding="oem" if stdout_pipe else None,
+            errors="replace" if stdout_pipe else None,
+            creationflags=flags,
+        )
+
+    class STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("lpReserved", wintypes.LPWSTR),
+            ("lpDesktop", wintypes.LPWSTR),
+            ("lpTitle", wintypes.LPWSTR),
+            ("dwX", wintypes.DWORD),
+            ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD),
+            ("dwYSize", wintypes.DWORD),
+            ("dwXCountChars", wintypes.DWORD),
+            ("dwYCountChars", wintypes.DWORD),
+            ("dwFillAttribute", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD),
+            ("cbReserved2", wintypes.WORD),
+            ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+            ("hStdInput", wintypes.HANDLE),
+            ("hStdOutput", wintypes.HANDLE),
+            ("hStdError", wintypes.HANDLE),
+        ]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wintypes.HANDLE),
+            ("hThread", wintypes.HANDLE),
+            ("dwProcessId", wintypes.DWORD),
+            ("dwThreadId", wintypes.DWORD),
+        ]
+
+    domain, username = _split_domain_user(user)
+    cmdline = subprocess.list2cmdline(cmd)
+    si = STARTUPINFOW()
+    si.cb = ctypes.sizeof(si)
+    si.dwFlags = 0x00000001
+    si.wShowWindow = 0
+    pi = PROCESS_INFORMATION()
+
+    LOGON_WITH_PROFILE = 0x00000001
+    CREATE_NO_WINDOW = 0x08000000
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    ok = advapi32.CreateProcessWithLogonW(
+        username,
+        domain,
+        password,
+        LOGON_WITH_PROFILE,
+        None,
+        ctypes.create_unicode_buffer(cmdline),
+        CREATE_NO_WINDOW,
+        None,
+        None,
+        ctypes.byref(si),
+        ctypes.byref(pi),
+    )
+    if ok:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class _WinLogonProc:
+            def __init__(self, h_proc, h_thread, pid_val):
+                self._h_proc = h_proc
+                self._h_thread = h_thread
+                self.pid = int(pid_val)
+                self.stdout = iter(())
+
+            def poll(self):
+                res = kernel32.WaitForSingleObject(self._h_proc, 0)
+                if res == 0:
+                    code = wintypes.DWORD(0)
+                    kernel32.GetExitCodeProcess(self._h_proc, ctypes.byref(code))
+                    return int(code.value)
+                return None
+
+            def wait(self):
+                kernel32.WaitForSingleObject(self._h_proc, 0xFFFFFFFF)
+                code = wintypes.DWORD(0)
+                kernel32.GetExitCodeProcess(self._h_proc, ctypes.byref(code))
+                kernel32.CloseHandle(self._h_thread)
+                kernel32.CloseHandle(self._h_proc)
+                return int(code.value)
+
+            def kill(self):
+                kernel32.TerminateProcess(self._h_proc, 1)
+
+            def terminate(self):
+                self.kill()
+
+        return _WinLogonProc(pi.hProcess, pi.hThread, pi.dwProcessId)  # type: ignore[return-value]
+
+    return subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE if stdout_pipe else subprocess.DEVNULL,
+        stderr=subprocess.STDOUT if stdout_pipe else subprocess.DEVNULL,
+        text=stdout_pipe,
+        encoding="oem" if stdout_pipe else None,
+        errors="replace" if stdout_pipe else None,
+        creationflags=CREATE_NO_WINDOW,
+    )
+
+
+
+
+def send_to_recycle_bin_no_prompt(path: str) -> tuple[bool, str]:
+    """Verschiebt Datei oder Ordner unter Windows direkt in den Papierkorb (ohne Dialog/Rückfrage)."""
+    if not os.path.exists(path):
+        return True, "Bereits nicht mehr vorhanden"
+    if os.name == "nt":
+        # SHFileOperationW: FO_DELETE = 3, FOF_ALLOWUNDO = 0x40, FOF_NOCONFIRMATION = 0x10, FOF_SILENT = 0x4, FOF_NOERRORUI = 0x400
+        class SHFILEOPSTRUCTW(ctypes.Structure):
+            _fields_ = [
+                ("hwnd", wintypes.HWND),
+                ("wFunc", wintypes.UINT),
+                ("pFrom", wintypes.LPCWSTR),
+                ("pTo", wintypes.LPCWSTR),
+                ("fFlags", wintypes.USHORT),
+                ("fAnyOperationsAborted", wintypes.BOOL),
+                ("hNameMappings", ctypes.c_void_p),
+                ("lpszProgressTitle", wintypes.LPCWSTR),
+            ]
+
+        p_from = os.path.normpath(path) + "\0\0"
+        op = SHFILEOPSTRUCTW()
+        op.hwnd = None
+        op.wFunc = 3  # FO_DELETE
+        op.pFrom = p_from
+        op.pTo = None
+        op.fFlags = 0x40 | 0x10 | 0x4 | 0x400
+        op.fAnyOperationsAborted = False
+        op.hNameMappings = None
+        op.lpszProgressTitle = None
+        res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+        if res == 0 and not op.fAnyOperationsAborted:
+            return True, "In Papierkorb verschoben"
+        return False, f"SHFileOperation Code {res}"
+
+    # Fallback außerhalb Windows
+    try:
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+        return True, "Entfernt"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def find_locking_pids_windows(file_path: str) -> list[int]:
+    """Ermittelt unter Windows per Restart Manager (rstrtmgr.dll) PIDs, die eine Datei sperren."""
+    if os.name != "nt" or not os.path.exists(file_path):
+        return []
+    try:
+        rstrtmgr = ctypes.WinDLL("rstrtmgr")
+        session_handle = wintypes.DWORD(0)
+        session_key = (wintypes.WCHAR * 256)()
+        res = rstrtmgr.RmStartSession(ctypes.byref(session_handle), 0, session_key)
+        if res != 0:
+            return []
+        try:
+            files = (wintypes.LPCWSTR * 1)(file_path)
+            res = rstrtmgr.RmRegisterResources(session_handle, 1, files, 0, None, 0, None)
+            if res != 0:
+                return []
+
+            class RM_UNIQUE_PROCESS(ctypes.Structure):
+                _fields_ = [("dwProcessId", wintypes.DWORD), ("ProcessStartTime", wintypes.FILETIME)]
+
+            class RM_PROCESS_INFO(ctypes.Structure):
+                _fields_ = [
+                    ("Process", RM_UNIQUE_PROCESS),
+                    ("strAppName", wintypes.WCHAR * 256),
+                    ("strServiceShortName", wintypes.WCHAR * 64),
+                    ("ApplicationType", wintypes.DWORD),
+                    ("AppStatus", wintypes.ULONG),
+                    ("TSSessionId", wintypes.DWORD),
+                    ("bRestartable", wintypes.BOOL),
+                ]
+
+            needed = wintypes.UINT(0)
+            proc_count = wintypes.UINT(0)
+            reason = wintypes.DWORD(0)
+            res = rstrtmgr.RmGetList(
+                session_handle,
+                ctypes.byref(needed),
+                ctypes.byref(proc_count),
+                None,
+                ctypes.byref(reason),
+            )
+            if res == 234 and needed.value > 0:  # ERROR_MORE_DATA
+                proc_count = wintypes.UINT(needed.value)
+                info_arr = (RM_PROCESS_INFO * proc_count.value)()
+                res = rstrtmgr.RmGetList(
+                    session_handle,
+                    ctypes.byref(needed),
+                    ctypes.byref(proc_count),
+                    info_arr,
+                    ctypes.byref(reason),
+                )
+                if res == 0:
+                    my_pid = os.getpid()
+                    return [
+                        int(info_arr[i].Process.dwProcessId)
+                        for i in range(proc_count.value)
+                        if int(info_arr[i].Process.dwProcessId) not in (0, 4, my_pid)
+                    ]
+            return []
+        finally:
+            rstrtmgr.RmEndSession(session_handle)
+    except Exception:
+        return []
+
+
+def kill_locking_processes(path: str, log_cb=None) -> None:
+    """Sucht sperrende Prozesse (Restart Manager + EXE-Namensabgleich) und beendet sie."""
+    if os.name != "nt":
+        return
+    pids: set[int] = set()
+    targets: list[str] = [path]
+    if os.path.isdir(path):
+        for r_dir, _dirs, files in os.walk(path):
+            for fn in files:
+                targets.append(os.path.join(r_dir, fn))
+                if len(targets) >= 200:
+                    break
+            if len(targets) >= 200:
+                break
+
+    for t in targets:
+        for pid in find_locking_pids_windows(t):
+            pids.add(pid)
+
+    for pid in pids:
+        if log_cb:
+            log_cb(f"[Kill] Beende blockierenden Prozess PID {pid}...\n")
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+    # Fallback: falls eine EXE mit identischem Namen läuft
+    base = os.path.basename(path)
+    if base.lower().endswith(".exe"):
+        subprocess.run(
+            ["taskkill", "/F", "/IM", base, "/T"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+
+def hardcore_delete_path(path: str, kill_locks: bool = True, log_cb=None) -> tuple[bool, str]:
+    """Löscht Datei oder Ordner direkt ohne Papierkorb (inkl. Attribut-Reset, Prozess-Kill & Reboot-Fallback)."""
+    if not os.path.exists(path):
+        return True, "Bereits nicht mehr vorhanden"
+
+    def _force_writable(func, p, _exc_info):
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+        except Exception:
+            pass
+        func(p)
+
+    if os.name == "nt":
+        subprocess.run(
+            ["attrib", "-R", "-S", "-H", path] + (["/S", "/D"] if os.path.isdir(path) else []),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+    if kill_locks:
+        kill_locking_processes(path, log_cb=log_cb)
+
+    try:
+        if os.path.isdir(path):
+            shutil.rmtree(path, onerror=_force_writable)
+        else:
+            try:
+                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            except Exception:
+                pass
+            os.remove(path)
+        return True, "Endgültig gelöscht"
+    except Exception as exc:
+        if os.name == "nt":
+            # Letzte Eskalation: beim nächsten Neustart entfernen (MOVEFILE_DELAY_UNTIL_REBOOT = 0x4)
+            try:
+                ok = ctypes.windll.kernel32.MoveFileExW(str(path), None, 0x4)
+                if ok:
+                    return False, f"Gesperrt ({exc}) – für Löschung beim nächsten Neustart vorgemerkt"
+            except Exception:
+                pass
+        return False, str(exc)
+
+
+
+
+class StopSignButton(tk.Canvas):
+    """Kompakter Notschalter als achteckiges rotes Stopschild mit weißer Schrift."""
+
+    def __init__(self, parent: tk.Misc, command, size: int = 34, bg: str = "#f8fafc"):
+        super().__init__(
+            parent,
+            width=size,
+            height=size,
+            bg=bg,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+        )
+        self._command = command
+        self._size = size
+        self._enabled = False
+        self._hover = False
+        self.bind("<Button-1>", self._on_click)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self._draw()
+
+    def set_enabled(self, enabled: bool):
+        self._enabled = bool(enabled)
+        self.configure(cursor="hand2" if self._enabled else "arrow")
+        self._draw()
+
+    def _on_enter(self, _event=None):
+        if self._enabled:
+            self._hover = True
+            self._draw()
+
+    def _on_leave(self, _event=None):
+        self._hover = False
+        self._draw()
+
+    def _on_click(self, _event=None):
+        if self._enabled and callable(self._command):
+            self._command()
+
+    def _draw(self):
+        self.delete("all")
+        s = self._size
+        pad = 2
+        c = s * 0.29
+        pts = [
+            pad + c, pad,
+            s - pad - c, pad,
+            s - pad, pad + c,
+            s - pad, s - pad - c,
+            s - pad - c, s - pad,
+            pad + c, s - pad,
+            pad, s - pad - c,
+            pad, pad + c,
+        ]
+        if not self._enabled:
+            fill = "#cbd5e1"
+            outline = "#94a3b8"
+            txt_color = "#64748b"
+        elif self._hover:
+            fill = "#991b1b"
+            outline = "#ffffff"
+            txt_color = "#ffffff"
+        else:
+            fill = "#dc2626"
+            outline = "#ffffff"
+            txt_color = "#ffffff"
+
+        self.create_polygon(pts, fill=fill, outline=outline, width=1.5)
+        self.create_text(
+            s / 2,
+            s / 2,
+            text="STOP",
+            fill=txt_color,
+            font=("Segoe UI", 6, "bold"),
+        )
+
+
+class ModernProgressRow(tk.Frame):
+    """
+    Moderner Fortschrittsbalken mit direkt dahinter liegendem Stopschild-Notschalter.
+    - Kopieren: sattes Wasserblau (#0284c7), nach Abschluss 3 Sekunden Grün (#16a34a)
+    - Löschen: Rot (#dc2626), nach Abschluss 3 Sekunden Schwarz (#000000)
+    """
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        stop_command,
+        active_color: str,
+        done_color: str,
+        idle_text: str = "Bereit",
+        bg: str = "#f8fafc",
+    ):
+        super().__init__(
+            parent,
+            bg=bg,
+            highlightbackground="#cbd5e1",
+            highlightthickness=1,
+            padx=10,
+            pady=6,
+        )
+        self.active_color = active_color
+        self.done_color = done_color
+        self.idle_text = idle_text
+        self._bg = bg
+
+        self._mode = "idle"  # "idle", "running", "done"
+        self._fraction = 0.0
+        self._pulse_pos = 0.0
+        self._status_text = idle_text
+        self._anim_job: str | None = None
+        self._reset_job: str | None = None
+
+        self.canvas = tk.Canvas(
+            self,
+            height=24,
+            bg="#e2e8f0",
+            highlightthickness=0,
+            bd=0,
+        )
+        self.canvas.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.canvas.bind("<Configure>", lambda _e: self._draw())
+
+        self.stop_btn = StopSignButton(self, command=stop_command, size=34, bg=bg)
+        self.stop_btn.pack(side="right")
+        HoverInfoTooltip(self.stop_btn, "Notschalter (Stopp): Bricht den laufenden Vorgang sofort ab.")
+
+        self._draw()
+
+    def start(self, text: str = "Läuft...", determinate: bool = False):
+        self._cancel_jobs()
+        self._mode = "running"
+        self._fraction = 0.0 if determinate else -1.0
+        self._pulse_pos = 0.0
+        self._status_text = text
+        self.stop_btn.set_enabled(True)
+        self._draw()
+        self._tick()
+
+    def set_progress(self, fraction: float, text: str | None = None):
+        if self._mode != "running":
+            return
+        self._fraction = max(0.0, min(1.0, float(fraction)))
+        if text is not None:
+            self._status_text = text
+        self._draw()
+
+    def set_status(self, text: str):
+        self._status_text = text
+        self._draw()
+
+    def finish(self, text: str = "Fertig", hold_ms: int = 3000):
+        self._cancel_jobs()
+        self._mode = "done"
+        self._fraction = 1.0
+        self._status_text = text
+        self.stop_btn.set_enabled(False)
+        self._draw()
+        self._reset_job = self.after(hold_ms, self.reset)
+
+    def reset(self):
+        self._cancel_jobs()
+        self._mode = "idle"
+        self._fraction = 0.0
+        self._status_text = self.idle_text
+        self.stop_btn.set_enabled(False)
+        self._draw()
+
+    def _cancel_jobs(self):
+        if self._anim_job is not None:
+            try:
+                self.after_cancel(self._anim_job)
+            except Exception:
+                pass
+            self._anim_job = None
+        if self._reset_job is not None:
+            try:
+                self.after_cancel(self._reset_job)
+            except Exception:
+                pass
+            self._reset_job = None
+
+    def _tick(self):
+        if self._mode != "running":
+            return
+        if self._fraction < 0.0:
+            self._pulse_pos = (self._pulse_pos + 0.032) % 1.32
+            self._draw()
+        self._anim_job = self.after(35, self._tick)
+
+    def _draw(self):
+        c = self.canvas
+        c.delete("all")
+        w = max(int(c.winfo_width()), 40)
+        h = max(int(c.winfo_height()), 24)
+
+        # Schiene
+        c.create_rectangle(0, 0, w, h, fill="#e2e8f0", outline="#cbd5e1", width=1)
+
+        if self._mode == "running":
+            if self._fraction >= 0.0:
+                fill_w = max(2, int(w * self._fraction))
+                c.create_rectangle(1, 1, fill_w, h - 1, fill=self.active_color, outline="")
+                # Feiner Glanzstreifen oben für modernen Look
+                c.create_rectangle(1, 1, fill_w, max(2, h // 3), fill=self.active_color, outline="")
+            else:
+                seg_w = max(56, int(w * 0.28))
+                x1 = int((self._pulse_pos - 0.32) * w)
+                x2 = x1 + seg_w
+                cx1 = max(1, x1)
+                cx2 = min(w - 1, x2)
+                if cx2 > cx1:
+                    c.create_rectangle(cx1, 1, cx2, h - 1, fill=self.active_color, outline="")
+            txt_color = "#0f172a" if self._fraction >= 0.0 and self._fraction < 0.45 else "#ffffff"
+        elif self._mode == "done":
+            c.create_rectangle(1, 1, w - 1, h - 1, fill=self.done_color, outline="")
+            txt_color = "#ffffff"
+        else:
+            txt_color = "#475569"
+
+        c.create_text(
+            w / 2,
+            h / 2,
+            text=self._status_text,
+            fill=txt_color,
+            font=("Segoe UI", 9, "bold"),
+        )
+
+
+class RedZoneConfirmDialog(tk.Toplevel):
+    """Bestätigungsdialog beim Öffnen des roten Lösch-Tabs."""
+
+    def __init__(self, parent: tk.Misc):
+        super().__init__(parent)
+        self.title("ACHTUNG – Endgültiges Löschen")
+        self.configure(bg="#fef2f2")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        self.confirmed = False
+
+        wrap = tk.Frame(self, bg="#fef2f2", padx=18, pady=16)
+        wrap.pack(fill="both", expand=True)
+
+        tk.Label(
+            wrap,
+            text="Rigorose Lösch-Sektion",
+            font=("Segoe UI", 12, "bold"),
+            bg="#fef2f2",
+            fg="#991b1b",
+            anchor="w",
+        ).pack(fill="x")
+
+        tk.Label(
+            wrap,
+            text=(
+                "Diese Sektion löscht rigoros alles, was du anhakst und mit 'Löschen' aktivierst – "
+                "direkt, am Papierkorb vorbei und ohne weitere Rückfrage ins digitale Jenseits."
+            ),
+            font=("Segoe UI", 9),
+            bg="#fef2f2",
+            fg="#1e293b",
+            justify="left",
+            wraplength=420,
+            anchor="w",
+        ).pack(fill="x", pady=(8, 14))
+
+        btn_row = tk.Frame(wrap, bg="#fef2f2")
+        btn_row.pack(fill="x")
+
+        btn_fire = tk.Button(
+            btn_row,
+            text="Feuer frei 👍🏻",
+            bg="#b91c1c",
+            fg="#ffffff",
+            activebackground="#991b1b",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=14,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+            command=self._accept,
+        )
+        btn_fire.pack(side="left", padx=(0, 8))
+
+        btn_nope = tk.Button(
+            btn_row,
+            text="😱 bloss ne!",
+            bg="#e2e8f0",
+            fg="#0f172a",
+            activebackground="#cbd5e1",
+            activeforeground="#0f172a",
+            relief="flat",
+            padx=14,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+            command=self._reject,
+        )
+        btn_nope.pack(side="left")
+
+        self.bind("<Return>", lambda _e: self._accept())
+        self.bind("<Escape>", lambda _e: self._reject())
+        self.protocol("WM_DELETE_WINDOW", self._reject)
+
+        self.after(20, btn_fire.focus_force)
+        self.wait_window()
+
+    def _accept(self):
+        self.confirmed = True
+        self.destroy()
+
+    def _reject(self):
+        self.confirmed = False
+        self.destroy()
+
+
+class HoverInfoTooltip:
+    """Tooltip-Fenster beim Hover über ein 'i'-Symbol, das offen bleibt solange der Zeiger darüber ruht."""
+
+    def __init__(self, widget: tk.Widget, text: str):
+        self.widget = widget
+        self.text = text
+        self.tip_window: tk.Toplevel | None = None
+        self.inside_widget = False
+        self.inside_tip = False
+        self._hide_job: str | None = None
+
+        widget.bind("<Enter>", self._on_widget_enter, add="+")
+        widget.bind("<Leave>", self._on_widget_leave, add="+")
+
+    def _on_widget_enter(self, _event=None):
+        self.inside_widget = True
+        self._cancel_hide()
+        self._show()
+
+    def _on_widget_leave(self, _event=None):
+        self.inside_widget = False
+        self._schedule_hide()
+
+    def _on_tip_enter(self, _event=None):
+        self.inside_tip = True
+        self._cancel_hide()
+
+    def _on_tip_leave(self, _event=None):
+        self.inside_tip = False
+        self._schedule_hide()
+
+    def _schedule_hide(self):
+        self._cancel_hide()
+        self._hide_job = self.widget.after(180, self._maybe_hide)
+
+    def _cancel_hide(self):
+        if self._hide_job is not None:
+            try:
+                self.widget.after_cancel(self._hide_job)
+            except Exception:
+                pass
+            self._hide_job = None
+
+    def _maybe_hide(self):
+        if not self.inside_widget and not self.inside_tip:
+            self._destroy()
+
+    def _show(self):
+        if self.tip_window is not None and self.tip_window.winfo_exists():
+            return
+
+        x = self.widget.winfo_rootx() + 20
+        y = self.widget.winfo_rooty() + 20
+
+        tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.configure(bg="#2b303a", padx=1, pady=1)
+        tw.wm_geometry(f"+{x}+{y}")
+
+        inner = tk.Frame(tw, bg="#f8fafc", padx=10, pady=8)
+        inner.pack(fill="both", expand=True)
+
+        lbl = tk.Label(
+            inner,
+            text=self.text,
+            justify="left",
+            wraplength=380,
+            bg="#f8fafc",
+            fg="#1e293b",
+            font=("Segoe UI", 9),
+        )
+        lbl.pack()
+
+        tw.bind("<Enter>", self._on_tip_enter, add="+")
+        tw.bind("<Leave>", self._on_tip_leave, add="+")
+        inner.bind("<Enter>", self._on_tip_enter, add="+")
+        inner.bind("<Leave>", self._on_tip_leave, add="+")
+        lbl.bind("<Enter>", self._on_tip_enter, add="+")
+        lbl.bind("<Leave>", self._on_tip_leave, add="+")
+
+        self.tip_window = tw
+
+    def _destroy(self):
+        if self.tip_window is not None:
+            try:
+                self.tip_window.destroy()
+            except Exception:
+                pass
+            self.tip_window = None
+
+
+class ConflictDecisionDialog(tk.Toplevel):
+    """Dialog bei bestehendem Ziel mit dem grünen Entschärfungs-Haken."""
+
+    def __init__(self, parent: tk.Misc, target_name: str, show_apply_all: bool = False):
+        super().__init__(parent)
+        self.title("Ziel existiert bereits")
+        self.configure(bg="#f1f5f9")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        self.choice: str | None = None  # "rename_alt", "overwrite", "cancel"
+        self.apply_all_var = tk.BooleanVar(value=False)
+
+        wrap = tk.Frame(self, bg="#f1f5f9", padx=16, pady=14)
+        wrap.pack(fill="both", expand=True)
+
+        tk.Label(
+            wrap,
+            text="Ziel bereits vorhanden",
+            font=("Segoe UI", 11, "bold"),
+            bg="#f1f5f9",
+            fg="#0f172a",
+            anchor="w",
+        ).pack(fill="x")
+
+        tk.Label(
+            wrap,
+            text=f"'{target_name}' existiert im Ziel bereits.\nWie soll fortgefahren werden?",
+            font=("Segoe UI", 9),
+            bg="#f1f5f9",
+            fg="#334155",
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", pady=(6, 12))
+
+        if show_apply_all:
+            tk.Checkbutton(
+                wrap,
+                text="Auf alle weiteren Konflikte in diesem Lauf anwenden",
+                variable=self.apply_all_var,
+                bg="#f1f5f9",
+                fg="#1e293b",
+                activebackground="#f1f5f9",
+                font=("Segoe UI", 9),
+            ).pack(anchor="w", pady=(0, 10))
+
+        btn_row = tk.Frame(wrap, bg="#f1f5f9")
+        btn_row.pack(fill="x")
+
+        tk.Button(
+            btn_row,
+            text="In *_alt umbenennen",
+            bg="#15803d",
+            fg="white",
+            activebackground="#166534",
+            activeforeground="white",
+            relief="flat",
+            padx=10,
+            pady=5,
+            command=lambda: self._pick("rename_alt"),
+        ).pack(side="left", padx=(0, 6))
+
+        tk.Button(
+            btn_row,
+            text="Direkt überschreiben",
+            bg="#b91c1c",
+            fg="white",
+            activebackground="#991b1b",
+            activeforeground="white",
+            relief="flat",
+            padx=10,
+            pady=5,
+            command=lambda: self._pick("overwrite"),
+        ).pack(side="left", padx=(0, 6))
+
+        tk.Button(
+            btn_row,
+            text="Abbrechen",
+            bg="#e2e8f0",
+            fg="#0f172a",
+            relief="flat",
+            padx=10,
+            pady=5,
+            command=lambda: self._pick("cancel"),
+        ).pack(side="right")
+
+        self.protocol("WM_DELETE_WINDOW", lambda: self._pick("cancel"))
+        self.wait_window()
+
+    def _pick(self, action: str):
+        self.choice = action
+        self.destroy()
+
+
+class RobocopyWorkbench:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("CopyDings v1.0")
+        self.root.geometry("1040x700")
+        self.root.minsize(780, 520)
+
+        self.config_data: dict = self._load_config()
+
+        # Zustand Tab 1: Robocopy
+        self.source_var = tk.StringVar(value=self.config_data.get("source", ""))
+        self.target_var = tk.StringVar(value=self.config_data.get("target", ""))
+
+        opts = self.config_data.get("options", {})
+        self.opt_e_var = tk.BooleanVar(value=bool(opts.get("e", False)))
+        self.opt_create_var = tk.BooleanVar(value=bool(opts.get("create", False)))
+        self.opt_l_var = tk.BooleanVar(value=bool(opts.get("l", False)))
+        self.opt_newer_var = tk.BooleanVar(value=bool(opts.get("newer", False)))
+        self.opt_mir_var = tk.BooleanVar(value=bool(opts.get("mir", False)))
+        self.opt_no_wait_var = tk.BooleanVar(value=bool(opts.get("no_wait", False)))
+        self.opt_fast_mt_var = tk.BooleanVar(value=bool(opts.get("fast_mt", False)))
+        self.opt_force_alt_var = tk.BooleanVar(value=bool(opts.get("force_alt", False)))
+        self.opt_confirm_alt_var = tk.BooleanVar(value=bool(opts.get("confirm_alt", False)))
+
+        self.active_process: subprocess.Popen | None = None
+        self.cancel_requested = False
+        self.worker_thread: threading.Thread | None = None
+        self.last_run_meta: dict = {}
+
+        # Zustand Tab 2: Explorer / Umbenennen / Suchen
+        self.explorer_dir_var = tk.StringVar(
+            value=self.config_data.get("explorer_dir", get_app_dir())
+        )
+        self.search_query_var = tk.StringVar(value="")
+        self.search_mode_var = tk.StringVar(value="name")  # "name" oder "content"
+        self.unblock_var = tk.BooleanVar(value=bool(self.config_data.get("unblock", False)))
+        self.auto_unzip_var = tk.BooleanVar(value=bool(self.config_data.get("auto_unzip", False)))
+        self.backup_files_var = tk.BooleanVar(value=bool(self.config_data.get("backup_files", False)))
+        self.nuke_dir_var = tk.StringVar(
+            value=self.config_data.get("nuke_dir", self.config_data.get("explorer_dir", get_app_dir()))
+        )
+
+        # item_id -> dict(path, name_part, ext_part, is_dir, active_flag, modified_str, created_str, size_str)
+        self.entries_by_iid: dict[str, dict] = {}
+        self.col_widths: dict[str, int] = self.config_data.get(
+            "col_widths",
+            {
+                "active": 72,
+                "ampel": 58,
+                "name": 290,
+                "ext": 95,
+                "type": 75,
+                "modified": 145,
+                "created": 145,
+                "size": 100,
+            },
+        )
+        self._inline_editor: tk.Entry | None = None
+        self._inline_meta: tuple[str, str] | None = None  # (iid, col_id)
+
+        self.admin_enabled_var = tk.BooleanVar(value=False)
+        self.admin_user_var = tk.StringVar(value="")
+        self.admin_pass_var = tk.StringVar(value="")
+        self.admin_show_pass_var = tk.BooleanVar(value=False)
+        self.admin_elevated_session = False
+        self._added_cmdkey_servers: set[str] = set()
+
+        self._apply_theme()
+        self._build_ui()
+        self._sync_option_rules()
+        self._toggle_admin_fields()
+        self.refresh_explorer_list()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close_app)
+
+    # ------------------------------------------------------------------
+    # Konfiguration & Design
+    # ------------------------------------------------------------------
+    def _load_config(self) -> dict:
+        if os.name == "nt":
+            try:
+                import winreg
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_READ) as key:
+                    raw, _ = winreg.QueryValueEx(key, REG_VALUE)
+                    data = json.loads(raw)
+                    if isinstance(data, dict):
+                        return data
+            except Exception:
+                pass
+        return {}
+
+    def save_config(self, show_info: bool = True) -> bool:
+        source = self.source_var.get().strip().strip('"')
+        target = self.target_var.get().strip().strip('"')
+        explorer_dir = self.explorer_dir_var.get().strip().strip('"') or get_app_dir()
+
+        self._persist_col_widths()
+
+        payload = {
+            "source": source,
+            "target": target,
+            "explorer_dir": explorer_dir,
+            "unblock": bool(self.unblock_var.get()),
+            "auto_unzip": bool(self.auto_unzip_var.get()),
+            "backup_files": bool(self.backup_files_var.get()),
+            "nuke_dir": self.nuke_dir_var.get().strip().strip('"') or get_app_dir(),
+            "col_widths": self.col_widths,
+            "options": {
+                "e": bool(self.opt_e_var.get()),
+                "create": bool(self.opt_create_var.get()),
+                "l": bool(self.opt_l_var.get()),
+                "newer": bool(self.opt_newer_var.get()),
+                "mir": bool(self.opt_mir_var.get()),
+                "no_wait": bool(self.opt_no_wait_var.get()),
+                "fast_mt": bool(self.opt_fast_mt_var.get()),
+                "force_alt": bool(self.opt_force_alt_var.get()),
+                "confirm_alt": bool(self.opt_confirm_alt_var.get()),
+            },
+        }
+
+        self.source_var.set(source)
+        self.target_var.set(target)
+        self.explorer_dir_var.set(explorer_dir)
+
+        try:
+            if os.name == "nt":
+                import winreg
+                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, REG_PATH) as key:
+                    winreg.SetValueEx(
+                        key,
+                        REG_VALUE,
+                        0,
+                        winreg.REG_SZ,
+                        json.dumps(payload, ensure_ascii=False),
+                    )
+            self.config_data = payload
+            if show_info:
+                self.append_log("Einstellungen und Pfade in der Registry gespeichert.\n")
+            return True
+        except Exception as exc:
+            messagebox.showerror("Fehler beim Speichern", f"Konnte Konfiguration nicht speichern:\n{exc}")
+            return False
+
+    def _apply_theme(self):
+        # Ruhiges, kontrastreiches Design ohne grelle Farben
+        self.bg_app = "#eef1f5"
+        self.bg_card = "#f8fafc"
+        self.bg_input = "#ffffff"
+        self.fg_text = "#1e293b"
+        self.fg_muted = "#475569"
+        self.border_subtle = "#cbd5e1"
+        self.accent_primary = "#2563eb"
+        self.accent_primary_hover = "#1d4ed8"
+        self.accent_danger = "#b91c1c"
+        self.accent_danger_hover = "#991b1b"
+        self.accent_success = "#15803d"
+        self.accent_success_hover = "#166534"
+
+        self.root.configure(bg=self.bg_app)
+
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+
+        style.configure("TNotebook", background=self.bg_app, borderwidth=0)
+        style.configure(
+            "TNotebook.Tab",
+            background="#dde3ec",
+            foreground=self.fg_text,
+            padding=[14, 7],
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", self.bg_card)],
+            foreground=[("selected", "#0f172a")],
+        )
+
+        style.configure(
+            "Treeview",
+            background=self.bg_input,
+            foreground=self.fg_text,
+            fieldbackground=self.bg_input,
+            rowheight=25,
+            font=("Segoe UI", 9),
+            bordercolor=self.border_subtle,
+            lightcolor=self.border_subtle,
+            darkcolor=self.border_subtle,
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", "#dbeafe")],
+            foreground=[("selected", "#0f172a")],
+        )
+        style.configure(
+            "Treeview.Heading",
+            background="#e2e8f0",
+            foreground="#0f172a",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+        )
+        style.map("Treeview.Heading", background=[("active", "#cbd5e1")])
+
+    def _card(self, parent: tk.Misc, pady=(0, 8)) -> tk.Frame:
+        return tk.Frame(
+            parent,
+            bg=self.bg_card,
+            highlightbackground=self.border_subtle,
+            highlightthickness=1,
+            padx=10,
+            pady=8,
+        )
+
+    def _make_btn(
+        self,
+        parent: tk.Misc,
+        text: str,
+        command,
+        bg: str | None = None,
+        fg: str | None = None,
+        active_bg: str | None = None,
+        state: str = "normal",
+    ) -> tk.Button:
+        return tk.Button(
+            parent,
+            text=text,
+            command=command,
+            state=state,
+            bg=bg or "#e2e8f0",
+            fg=fg or self.fg_text,
+            activebackground=active_bg or "#cbd5e1",
+            activeforeground=fg or self.fg_text,
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold" if bg else "normal"),
+        )
+
+    # ------------------------------------------------------------------
+    # Haupt-UI
+    # ------------------------------------------------------------------
+    def _build_ui(self):
+        shell = tk.Frame(self.root, bg=self.bg_app)
+        shell.pack(fill="both", expand=True, padx=10, pady=10)
+
+        # Zentrale Kopfzeile: Admin-Haken + Zugangsdaten (nur Sitzung, beim Beenden gelöscht)
+        header_card = tk.Frame(
+            shell,
+            bg=self.bg_card,
+            highlightbackground=self.border_subtle,
+            highlightthickness=1,
+            padx=10,
+            pady=6,
+        )
+        header_card.pack(fill="x", pady=(0, 8))
+
+        tk.Checkbutton(
+            header_card,
+            text="Admin",
+            variable=self.admin_enabled_var,
+            command=self._toggle_admin_fields,
+            bg=self.bg_card,
+            fg="#991b1b",
+            activebackground=self.bg_card,
+            activeforeground="#991b1b",
+            selectcolor=self.bg_input,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).pack(side="left", padx=(0, 10))
+
+        self._admin_controls_frame = tk.Frame(header_card, bg=self.bg_card)
+        self._admin_controls_frame.pack(side="left", fill="x", expand=True)
+
+        tk.Label(
+            self._admin_controls_frame,
+            text="Benutzer:",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(0, 4))
+
+        self.entry_admin_user = tk.Entry(
+            self._admin_controls_frame,
+            textvariable=self.admin_user_var,
+            width=18,
+            bg=self.bg_input,
+            fg=self.fg_text,
+            relief="solid",
+            bd=1,
+            font=("Segoe UI", 9),
+        )
+        self.entry_admin_user.pack(side="left", padx=(0, 8), ipady=2)
+
+        tk.Label(
+            self._admin_controls_frame,
+            text="Passwort:",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(0, 4))
+
+        self.entry_admin_pass = tk.Entry(
+            self._admin_controls_frame,
+            textvariable=self.admin_pass_var,
+            show="*",
+            width=18,
+            bg=self.bg_input,
+            fg=self.fg_text,
+            relief="solid",
+            bd=1,
+            font=("Segoe UI", 9),
+        )
+        self.entry_admin_pass.pack(side="left", padx=(0, 4), ipady=2)
+
+        self.btn_eye_pass = tk.Button(
+            self._admin_controls_frame,
+            text="👁",
+            command=self._toggle_password_visibility,
+            bg="#e2e8f0",
+            fg="#0f172a",
+            activebackground="#cbd5e1",
+            relief="flat",
+            bd=0,
+            padx=7,
+            pady=2,
+            cursor="hand2",
+            font=("Segoe UI", 9),
+        )
+        self.btn_eye_pass.pack(side="left", padx=(0, 8))
+
+        self.btn_apply_admin = self._make_btn(
+            self._admin_controls_frame,
+            "Admin anwenden",
+            self.apply_admin_elevation,
+            bg=self.accent_danger,
+            fg="#ffffff",
+            active_bg=self.accent_danger_hover,
+        )
+        self.btn_apply_admin.pack(side="left", padx=(0, 8))
+
+        self.lbl_admin_status = tk.Label(
+            self._admin_controls_frame,
+            text="Nur Sitzung (wird beim Beenden gelöscht)",
+            bg=self.bg_card,
+            fg=self.fg_muted,
+            font=("Segoe UI", 8),
+        )
+        self.lbl_admin_status.pack(side="left")
+
+        tab_bar = tk.Frame(shell, bg=self.bg_app)
+        tab_bar.pack(fill="x")
+
+        self._tab_buttons: dict[str, tk.Button] = {}
+
+        def make_tab_btn(key: str, label: str, is_red: bool = False):
+            wrap = tk.Frame(tab_bar, bg="#dc2626" if is_red else self.bg_app)
+            wrap.pack(side="left", padx=(0, 3))
+            if is_red:
+                tk.Frame(wrap, bg="#ffffff", height=2).pack(fill="x")
+            btn = tk.Button(
+                wrap,
+                text=label,
+                command=lambda k=key: self.switch_tab(k),
+                bg="#dc2626" if is_red else "#dde3ec",
+                fg="#ffffff" if is_red else self.fg_text,
+                activebackground="#b91c1c" if is_red else self.bg_card,
+                activeforeground="#ffffff" if is_red else "#0f172a",
+                relief="flat",
+                bd=0,
+                padx=14,
+                pady=7,
+                cursor="hand2",
+                font=("Segoe UI", 9, "bold"),
+            )
+            btn.pack(fill="both")
+            self._tab_buttons[key] = btn
+
+        make_tab_btn("robocopy", "KopierDings", is_red=False)
+        make_tab_btn("explorer", "DateiDings", is_red=False)
+        make_tab_btn("nuke", "Hardcore-LöschDings", is_red=True)
+
+        self._tab_host = tk.Frame(shell, bg=self.bg_app)
+        self._tab_host.pack(fill="both", expand=True)
+
+        footer = tk.Label(
+            shell,
+            text="Designed by 🔨",
+            bg=self.bg_app,
+            fg=self.fg_muted,
+            font=("Segoe UI", 8),
+            anchor="e",
+        )
+        footer.pack(fill="x", pady=(6, 0))
+
+        self.tab_robocopy = tk.Frame(self._tab_host, bg=self.bg_app)
+        self.tab_explorer = tk.Frame(self._tab_host, bg=self.bg_app)
+        self.tab_nuke = tk.Frame(self._tab_host, bg=self.bg_app)
+
+        self._tab_frames = {
+            "robocopy": self.tab_robocopy,
+            "explorer": self.tab_explorer,
+            "nuke": self.tab_nuke,
+        }
+        self._last_safe_key = "robocopy"
+
+        self._build_robocopy_tab(self.tab_robocopy)
+        self._build_explorer_tab(self.tab_explorer)
+        self._build_nuke_tab(self.tab_nuke)
+        self.switch_tab("robocopy")
+
+    def _confirm_hardcore_action(self) -> bool:
+        dlg = RedZoneConfirmDialog(self.root)
+        return bool(dlg.confirmed)
+
+    def switch_tab(self, key: str):
+        if key == "nuke":
+            if not self._confirm_hardcore_action():
+                return
+            self.refresh_nuke_list()
+        else:
+            self._last_safe_key = key
+
+        for k, frame in self._tab_frames.items():
+            frame.pack_forget()
+            if k != "nuke":
+                self._tab_buttons[k].configure(
+                    bg=self.bg_card if k == key else "#dde3ec",
+                    fg="#0f172a" if k == key else self.fg_text,
+                )
+        self._tab_frames[key].pack(fill="both", expand=True)
+
+    # ------------------------------------------------------------------
+    # Tab 1: Robocopy
+    # ------------------------------------------------------------------
+    def _add_option_with_info(
+        self,
+        parent: tk.Misc,
+        text: str,
+        variable: tk.BooleanVar,
+        info_text: str,
+        fg: str | None = None,
+        command=None,
+        row: int = 0,
+        col: int = 0,
+    ):
+        cell = tk.Frame(parent, bg=self.bg_card)
+        cell.grid(row=row, column=col, sticky="w", padx=(0, 14), pady=3)
+
+        cb = tk.Checkbutton(
+            cell,
+            text=text,
+            variable=variable,
+            command=command,
+            bg=self.bg_card,
+            fg=fg or self.fg_text,
+            activebackground=self.bg_card,
+            activeforeground=fg or self.fg_text,
+            selectcolor=self.bg_input,
+            font=("Segoe UI", 9, "bold" if fg else "normal"),
+            cursor="hand2",
+        )
+        cb.pack(side="left")
+
+        info_lbl = tk.Label(
+            cell,
+            text="i",
+            bg="#cbd5e1",
+            fg="#0f172a",
+            font=("Segoe UI", 8, "bold"),
+            width=2,
+            cursor="question_arrow",
+        )
+        info_lbl.pack(side="left", padx=(4, 0))
+        HoverInfoTooltip(info_lbl, info_text)
+        return cb
+
+    def _build_robocopy_tab(self, parent: tk.Frame):
+        # 1. Optionen oben
+        card_opts = self._card(parent)
+        card_opts.pack(fill="x", pady=(0, 8))
+
+        tk.Label(
+            card_opts,
+            text="Kopier-Optionen (Standard ohne Parameter – nur Quelle & Ziel)",
+            bg=self.bg_card,
+            fg=self.fg_muted,
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 4))
+
+        self._add_option_with_info(
+            card_opts,
+            "Unterordner /E",
+            self.opt_e_var,
+            "Kopiert alle Unterordner inklusive leerer Verzeichnisse.\n"
+            "Sinnvolle Kombi: Mit 'Nur Baumstruktur (/CREATE)' zum Anlegen leerer Ordnerbäume.",
+            command=self._sync_option_rules,
+            row=1,
+            col=0,
+        )
+        self._add_option_with_info(
+            card_opts,
+            "Nur Baumstruktur (/CREATE)",
+            self.opt_create_var,
+            "Legt Ordner und 0-Byte-Dateien als Platzhalter an, ohne Nutzdaten zu kopieren.\n"
+            "Sinnvolle Kombi: Mit '/E' für vollständige Verzeichnisstrukturen.",
+            command=self._sync_option_rules,
+            row=1,
+            col=1,
+        )
+        self._add_option_with_info(
+            card_opts,
+            "Probelauf (/L)",
+            self.opt_l_var,
+            "Listet nur auf, was Robocopy tun würde – schreibt, löscht oder benennt nichts um.\n"
+            "Sinnvolle Kombi: Vor Spiegeln (/MIR) oder erzwungenem Kopieren zum Gegenprüfen.",
+            command=self._sync_option_rules,
+            row=1,
+            col=2,
+        )
+        self._add_option_with_info(
+            card_opts,
+            "Nur Neueres (/XO)",
+            self.opt_newer_var,
+            "Überspringt ältere/unveränderte Dateien im Ziel (inkl. /FFT für 2s-Zeitstempel-Toleranz).\n"
+            "Sinnvolle Kombi: Mit '/E' für inkrementelle Updates ohne Spiegel-Löschung.",
+            command=self._sync_option_rules,
+            row=1,
+            col=3,
+        )
+
+        self._add_option_with_info(
+            card_opts,
+            "Spiegeln (/MIR)",
+            self.opt_mir_var,
+            "Gleiche Ziel exakt an Quelle an und löscht überzählige Dateien/Ordner im Ziel.\n"
+            "Sinnvolle Kombi: Mit 'Probelauf (/L)' testen. Beißt sich mit '*_alt' im Ziel (daher *_alt ausgeschlossen).",
+            command=self._sync_option_rules,
+            row=2,
+            col=0,
+        )
+        self._add_option_with_info(
+            card_opts,
+            "Nicht warten (/R:0 /W:0)",
+            self.opt_no_wait_var,
+            "Keine Wiederholungsversuche und 0 Sekunden Wartezeit bei gesperrten oder blockierten Dateien.\n"
+            "Sinnvolle Kombi: Bei großen Deployments mit gesperrten DLLs, damit das Tool nicht hängt.",
+            command=self._sync_option_rules,
+            row=2,
+            col=1,
+        )
+
+        # Roter Haken 1: Ultraschnelles Kopieren
+        self._add_option_with_info(
+            card_opts,
+            "Ultraschnelles Kopieren (/MT:16)",
+            self.opt_fast_mt_var,
+            "Startet 16 parallele Kopier-Threads für deutlich höheren Durchsatz bei vielen/großen Dateien.\n"
+            "Sinnvolle Kombi: Mit '/E' oder '/XO' auf schnellen Datenträgern/SMB; bei Ziel-Limits ggf. behutsam nutzen.",
+            fg=self.accent_danger,
+            command=self._sync_option_rules,
+            row=2,
+            col=2,
+        )
+
+        # Roter Haken 2 + Grüner Entschärfungs-Haken daneben
+        force_cell = tk.Frame(card_opts, bg=self.bg_card)
+        force_cell.grid(row=2, column=3, sticky="w", padx=(0, 6), pady=3)
+
+        tk.Checkbutton(
+            force_cell,
+            text="Erzwungen (*_alt)",
+            variable=self.opt_force_alt_var,
+            command=self._sync_option_rules,
+            bg=self.bg_card,
+            fg=self.accent_danger,
+            activebackground=self.bg_card,
+            activeforeground=self.accent_danger,
+            selectcolor=self.bg_input,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).pack(side="left")
+
+        self.confirm_alt_cb = tk.Checkbutton(
+            force_cell,
+            text="Vorher fragen",
+            variable=self.opt_confirm_alt_var,
+            command=self._sync_option_rules,
+            bg=self.bg_card,
+            fg=self.accent_success,
+            activebackground=self.bg_card,
+            activeforeground=self.accent_success,
+            selectcolor=self.bg_input,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        self.confirm_alt_cb.pack(side="left", padx=(6, 0))
+
+        info_alt = tk.Label(
+            force_cell,
+            text="i",
+            bg="#cbd5e1",
+            fg="#0f172a",
+            font=("Segoe UI", 8, "bold"),
+            width=2,
+            cursor="question_arrow",
+        )
+        info_alt.pack(side="left", padx=(4, 0))
+        HoverInfoTooltip(
+            info_alt,
+            "Rot ('Erzwungen *_alt'): Benennt ein bestehendes Ziel vorab in Name_alt / Ordner_alt um.\n"
+            "Grün ('Vorher fragen'): Entschärft den roten Haken und fragt bei bestehendem Ziel, "
+            "ob in *_alt umbenannt oder direkt überschrieben werden soll.\n"
+            "Hinweis: *_alt wird bei /MIR automatisch ausgeschlossen, damit es nicht wegspiegelt.",
+        )
+
+        # 2. Zeile 1 (Quelle) & Zeile 2 (Ziel)
+        card_paths = self._card(parent)
+        card_paths.pack(fill="x", pady=(0, 8))
+
+        row1 = tk.Frame(card_paths, bg=self.bg_card)
+        row1.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            row1,
+            text="1. Quelle:",
+            width=10,
+            anchor="w",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+        tk.Entry(
+            row1,
+            textvariable=self.source_var,
+            bg=self.bg_input,
+            fg=self.fg_text,
+            relief="solid",
+            bd=1,
+            font=("Segoe UI", 9),
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=3)
+        self._make_btn(row1, "Auswählen...", self.choose_source_popup).pack(side="left")
+
+        row2 = tk.Frame(card_paths, bg=self.bg_card)
+        row2.pack(fill="x")
+        tk.Label(
+            row2,
+            text="2. Ziel:",
+            width=10,
+            anchor="w",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+        tk.Entry(
+            row2,
+            textvariable=self.target_var,
+            bg=self.bg_input,
+            fg=self.fg_text,
+            relief="solid",
+            bd=1,
+            font=("Segoe UI", 9),
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=3)
+        self._make_btn(row2, "Ordner...", self.browse_target_folder).pack(side="left")
+
+        # 3. Aktionsleiste
+        actions = tk.Frame(parent, bg=self.bg_app)
+        actions.pack(fill="x", pady=(0, 8))
+
+        self._make_btn(
+            actions,
+            "Speichern & Übernehmen",
+            lambda: self.save_config(show_info=True),
+        ).pack(side="left", padx=(0, 6))
+
+        self.btn_run = self._make_btn(
+            actions,
+            "Rigoros rüber damit",
+            self.start_robocopy,
+            bg=self.accent_primary,
+            fg="#ffffff",
+            active_bg=self.accent_primary_hover,
+        )
+        self.btn_run.pack(side="left", padx=(0, 6))
+
+        self.btn_cancel = self._make_btn(
+            actions,
+            "Abbruch",
+            self.cancel_robocopy,
+            bg=self.accent_danger,
+            fg="#ffffff",
+            active_bg=self.accent_danger_hover,
+            state="disabled",
+        )
+        self.btn_cancel.pack(side="left", padx=(0, 6))
+
+        self.btn_trash_t1 = self._make_btn(
+            actions,
+            "In Papierkorb löschen",
+            self.delete_t1_to_recycle_bin,
+        )
+        self.btn_trash_t1.pack(side="left", padx=(0, 6))
+
+        self.btn_pdf = self._make_btn(
+            actions,
+            "Log als PDF",
+            self.export_log_pdf,
+        )
+        self.btn_pdf.pack(side="right")
+
+        # 3b. Moderner Fortschrittsbalken (Wasserblau -> 3 Sek. Grün bei Fertigstellung) + Stopschild dahinter
+        self.copy_progress = ModernProgressRow(
+            parent,
+            stop_command=self.cancel_robocopy,
+            active_color="#0284c7",
+            done_color="#16a34a",
+            idle_text="Kopierstatus: Bereit",
+            bg=self.bg_card,
+        )
+        self.copy_progress.pack(fill="x", pady=(0, 8))
+
+        # 4. Ausgabe-Log
+        card_log = self._card(parent)
+        card_log.pack(fill="both", expand=True)
+
+        self.log_box = scrolledtext.ScrolledText(
+            card_log,
+            state="disabled",
+            wrap="word",
+            bg=self.bg_input,
+            fg=self.fg_text,
+            font=("Consolas", 9),
+            relief="flat",
+            bd=0,
+        )
+        self.log_box.pack(fill="both", expand=True)
+
+
+    def delete_t1_to_recycle_bin(self):
+        """Löscht ausgewählte/eingetragene Datei oder Ordner aus Tab 1 direkt in den Papierkorb (ohne Rückfrage)."""
+        win = tk.Toplevel(self.root)
+        win.title("In Papierkorb löschen")
+        win.configure(bg=self.bg_card)
+        win.resizable(False, False)
+        win.transient(self.root)
+        win.grab_set()
+
+        src_p = self.source_var.get().strip().strip('"')
+        tgt_p = self.target_var.get().strip().strip('"')
+
+        del_src_var = tk.BooleanVar(value=bool(src_p and os.path.exists(src_p)))
+        del_tgt_var = tk.BooleanVar(value=False)
+
+        wrap = tk.Frame(win, bg=self.bg_card, padx=14, pady=12)
+        wrap.pack(fill="both", expand=True)
+
+        tk.Label(
+            wrap,
+            text="Direkt in den Papierkorb (ohne Rückfrage):",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 6))
+
+        tk.Checkbutton(
+            wrap,
+            text=f"Quelle: {src_p or '(leer)'}",
+            variable=del_src_var,
+            bg=self.bg_card,
+            fg=self.fg_text,
+            selectcolor=self.bg_input,
+            font=("Segoe UI", 9),
+            anchor="w",
+        ).pack(fill="x", pady=2)
+
+        tk.Checkbutton(
+            wrap,
+            text=f"Ziel: {tgt_p or '(leer)'}",
+            variable=del_tgt_var,
+            bg=self.bg_card,
+            fg=self.fg_text,
+            selectcolor=self.bg_input,
+            font=("Segoe UI", 9),
+            anchor="w",
+        ).pack(fill="x", pady=2)
+
+        def run_trash():
+            chosen = []
+            if del_src_var.get() and src_p:
+                chosen.append(src_p)
+            if del_tgt_var.get() and tgt_p:
+                chosen.append(tgt_p)
+            win.destroy()
+            if not chosen:
+                return
+            with self._admin_ctx():
+                for p in chosen:
+                    ok, info = send_to_recycle_bin_no_prompt(p)
+                    self.append_log(f"[Papierkorb {'OK' if ok else 'FEHLER'}] {p} -> {info}\n")
+            self.refresh_explorer_list()
+            self.refresh_nuke_list()
+
+        btn_row = tk.Frame(wrap, bg=self.bg_card)
+        btn_row.pack(fill="x", pady=(10, 0))
+        self._make_btn(
+            btn_row,
+            "In Papierkorb",
+            run_trash,
+            bg=self.accent_primary,
+            fg="#ffffff",
+            active_bg=self.accent_primary_hover,
+        ).pack(side="left", padx=(0, 6))
+        self._make_btn(btn_row, "Abbrechen", win.destroy).pack(side="left")
+
+    def _sync_option_rules(self):
+        # Grüner Haken "Vorher fragen" ist nur sinnvoll aktiv, wenn roter *_alt gesetzt ist
+        if self.opt_force_alt_var.get():
+            self.confirm_alt_cb.configure(state="normal")
+        else:
+            self.opt_confirm_alt_var.set(False)
+            self.confirm_alt_cb.configure(state="disabled")
+
+    def choose_source_popup(self):
+        """Ein Button 'Auswählen...' mit direkter Wahl zwischen Ordner und Datei."""
+        menu = tk.Menu(self.root, tearoff=0, bg=self.bg_input, fg=self.fg_text)
+        menu.add_command(label="Quellordner wählen...", command=self.browse_source_folder)
+        menu.add_command(label="Quelldatei wählen...", command=self.browse_source_file)
+        try:
+            x = self.root.winfo_pointerx()
+            y = self.root.winfo_pointery()
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def browse_source_folder(self):
+        init_dir = self.source_var.get()
+        if init_dir and os.path.isfile(init_dir):
+            init_dir = os.path.dirname(init_dir)
+        path = filedialog.askdirectory(title="Quellordner auswählen", initialdir=init_dir or None)
+        if path:
+            self.source_var.set(os.path.normpath(path))
+
+    def browse_source_file(self):
+        init_dir = self.source_var.get()
+        if init_dir and os.path.isfile(init_dir):
+            init_dir = os.path.dirname(init_dir)
+        path = filedialog.askopenfilename(title="Quelldatei auswählen", initialdir=init_dir or None)
+        if path:
+            self.source_var.set(os.path.normpath(path))
+
+    def browse_target_folder(self):
+        path = filedialog.askdirectory(
+            title="Zielverzeichnis auswählen",
+            initialdir=self.target_var.get() or None,
+        )
+        if path:
+            self.target_var.set(os.path.normpath(path))
+
+    def _prepare_target_conflict(self, source: str, target: str) -> tuple[str, str] | None:
+        """
+        Prüft bei aktivem rotem '*_alt'-Haken, ob Ziel schon vorhanden ist.
+        Gibt (effektives_ziel, notiz) zurück oder None bei Abbruch.
+        """
+        if not self.opt_force_alt_var.get():
+            return target, "Standard-Ziel ohne *_alt-Umbennung"
+
+        is_src_file = os.path.isfile(source)
+        src_base = os.path.basename(os.path.normpath(source))
+
+        # Bei Ordnerquelle liegt das Zielobjekt meist unter <target>\<src_base>, bei Datei unter <target>\<src_base>
+        if os.path.isdir(source):
+            candidate_obj = os.path.join(target, src_base) if not self.opt_mir_var.get() else target
+        else:
+            candidate_obj = os.path.join(target, src_base)
+
+        if not os.path.exists(candidate_obj):
+            return target, "Kein bestehendes Zielobjekt gefunden"
+
+        mode = "rename_alt"
+        if self.opt_confirm_alt_var.get():
+            dlg = ConflictDecisionDialog(self.root, os.path.basename(candidate_obj), show_apply_all=False)
+            if dlg.choice == "cancel" or dlg.choice is None:
+                return None
+            mode = dlg.choice
+
+        if mode == "overwrite":
+            return target, f"Auf Wunsch direkt überschrieben ({candidate_obj})"
+
+        alt_path = make_unique_alt_path(candidate_obj)
+        try:
+            os.rename(candidate_obj, alt_path)
+            msg = f"Bestehendes Ziel umbenannt: '{candidate_obj}' -> '{alt_path}'"
+            self.append_log(f"[*_alt] {msg}\n")
+            return target, msg
+        except Exception as exc:
+            messagebox.showerror("Umbenennen fehlgeschlagen", f"Konnte '{candidate_obj}' nicht in *_alt umbenennen:\n{exc}")
+            return None
+
+    def build_robocopy_cmd(self, source: str, target: str) -> list[str]:
+        norm_source = os.path.normpath(source)
+        norm_target = os.path.normpath(target)
+
+        if os.path.isfile(norm_source):
+            cmd = ["robocopy", os.path.dirname(norm_source), norm_target, os.path.basename(norm_source)]
+        else:
+            cmd = ["robocopy", norm_source, norm_target]
+            if self.opt_e_var.get() or self.opt_create_var.get():
+                cmd.append("/E")
+
+        if self.opt_create_var.get():
+            cmd.append("/CREATE")
+
+        if self.opt_newer_var.get():
+            cmd.extend(["/XO", "/FFT"])
+
+        if self.opt_mir_var.get():
+            cmd.append("/MIR")
+            if self.opt_force_alt_var.get():
+                # Schützt *_alt-Backups vor Spiegel-Löschung
+                cmd.extend(["/XF", "*_alt.*", "*_alt_*.*", "/XD", "*_alt", "*_alt_*"])
+
+        if self.opt_no_wait_var.get():
+            cmd.extend(["/R:0", "/W:0"])
+
+        if self.opt_fast_mt_var.get():
+            cmd.append("/MT:16")
+
+        if self.opt_l_var.get():
+            cmd.append("/L")
+
+        return cmd
+
+    def start_robocopy(self):
+        if self.worker_thread and self.worker_thread.is_alive():
+            messagebox.showinfo("Läuft bereits", "Ein Kopier-Vorgang läuft gerade.")
+            return
+
+        if not self.save_config(show_info=False):
+            return
+
+        source = self.source_var.get().strip()
+        target = self.target_var.get().strip()
+
+        if not os.path.exists(source):
+            messagebox.showerror("Quelle nicht gefunden", f"Die Quelle existiert nicht:\n{source}")
+            return
+
+        with self._admin_ctx():
+            prep = self._prepare_target_conflict(source, target)
+        if prep is None:
+            self.append_log("[Abgebrochen] Vorgang durch Benutzer abgebrochen.\n")
+            return
+        effective_target, prep_note = prep
+
+        cmd = self.build_robocopy_cmd(source, effective_target)
+        self.cancel_requested = False
+        self.btn_run.configure(state="disabled")
+        self.btn_cancel.configure(state="normal")
+
+        self.last_run_meta = {
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "source": source,
+            "target": effective_target,
+            "prep_note": prep_note,
+            "command": " ".join(cmd),
+            "exit_code": None,
+            "cancelled": False,
+        }
+
+        self.append_log(f"\n--- Starte: {' '.join(cmd)} ---\n")
+        self.copy_progress.start("Kopiervorgang läuft...", determinate=False)
+
+        self.worker_thread = threading.Thread(
+            target=self._robocopy_worker,
+            args=(cmd,),
+            daemon=True,
+        )
+        self.worker_thread.start()
+
+    def _robocopy_worker(self, cmd: list[str]):
+        code = -1
+        try:
+            creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            if self._has_admin_creds():
+                proc = run_process_with_admin_logon(
+                    cmd,
+                    self.admin_user_var.get(),
+                    self.admin_pass_var.get(),
+                    stdout_pipe=True,
+                )
+            else:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="oem",
+                    errors="replace",
+                    creationflags=creationflags,
+                )
+            self.active_process = proc
+
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if self.cancel_requested:
+                    break
+                self.root.after(0, self.append_log, line)
+
+            if self.cancel_requested:
+                self._kill_process_tree(proc)
+                code = proc.poll() if proc.poll() is not None else -9
+            else:
+                code = proc.wait()
+
+        except FileNotFoundError:
+            self.root.after(
+                0,
+                messagebox.showerror,
+                "Kopierdienst fehlt",
+                "System-Kopierdienst (robocopy.exe) wurde nicht gefunden.",
+            )
+        except Exception as exc:
+            self.root.after(0, self.append_log, f"\n[Fehler beim Ausführen] {exc}\n")
+        finally:
+            self.active_process = None
+            self.root.after(0, self._on_robocopy_finished, code)
+
+    def _kill_process_tree(self, proc: subprocess.Popen):
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            else:
+                proc.kill()
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def cancel_robocopy(self):
+        self.cancel_requested = True
+        self.append_log("\n[Abbruch angefordert] Beende Kopier-Prozess...\n")
+        if self.active_process is not None:
+            self._kill_process_tree(self.active_process)
+
+    def _on_robocopy_finished(self, return_code: int):
+        self.btn_run.configure(state="normal")
+        self.btn_cancel.configure(state="disabled")
+        self.last_run_meta["exit_code"] = return_code
+        self.last_run_meta["cancelled"] = self.cancel_requested
+
+        if self.cancel_requested:
+            self.append_log("--- Abgebrochen (Prozess gestoppt) ---\n")
+            self.copy_progress.reset()
+        elif 0 <= return_code <= 7:
+            self.append_log(f"--- Fertig (Robocopy Exit-Code: {return_code}) ---\n")
+            self.copy_progress.finish("Kopiervorgang abgeschlossen", hold_ms=3000)
+        else:
+            self.append_log(f"--- Fehler / Abbruch (Robocopy Exit-Code: {return_code}) ---\n")
+            self.copy_progress.finish(f"Beendet mit Code {return_code}", hold_ms=3000)
+            messagebox.showwarning(
+                "CopyDings Hinweis",
+                f"Der Kopiervorgang wurde mit Code {return_code} beendet.\nÜber 'Log als PDF' kannst du eine Fehler-Auswertung exportieren.",
+            )
+
+    def append_log(self, text: str):
+        self.log_box.configure(state="normal")
+        self.log_box.insert(tk.END, text)
+        self.log_box.see(tk.END)
+        self.log_box.configure(state="disabled")
+
+    def get_log_text(self) -> str:
+        return self.log_box.get("1.0", tk.END).strip()
+
+    def export_log_pdf(self):
+        log_text = self.get_log_text()
+        if not log_text:
+            messagebox.showinfo("Kein Log", "Es liegt noch kein Log-Inhalt vor.")
+            return
+
+        default_name = f"copydings_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+        out_path = filedialog.asksaveasfilename(
+            title="Log als PDF speichern",
+            defaultextension=".pdf",
+            initialfile=default_name,
+            filetypes=[("PDF-Datei", "*.pdf")],
+        )
+        if not out_path:
+            return
+
+        exit_code = int(self.last_run_meta.get("exit_code") or 0)
+        findings = analyze_robocopy_failure(exit_code, log_text)
+
+        try:
+            doc = SimpleDocTemplate(
+                out_path,
+                pagesize=A4,
+                leftMargin=16 * mm,
+                rightMargin=16 * mm,
+                topMargin=16 * mm,
+                bottomMargin=16 * mm,
+            )
+            styles = getSampleStyleSheet()
+            title_style = ParagraphStyle(
+                "TitleStyle",
+                parent=styles["Heading1"],
+                fontSize=15,
+                textColor=colors.HexColor("#0f172a"),
+                spaceAfter=6,
+            )
+            h2_style = ParagraphStyle(
+                "H2Style",
+                parent=styles["Heading2"],
+                fontSize=11,
+                textColor=colors.HexColor("#1e293b"),
+                spaceBefore=10,
+                spaceAfter=4,
+            )
+            body_style = ParagraphStyle(
+                "BodyStyle",
+                parent=styles["Normal"],
+                fontSize=9,
+                leading=12,
+                textColor=colors.HexColor("#1e293b"),
+            )
+            mono_style = ParagraphStyle(
+                "MonoStyle",
+                parent=styles["Code"],
+                fontSize=7.5,
+                leading=9.5,
+                textColor=colors.HexColor("#0f172a"),
+            )
+
+            story = [Paragraph("CopyDings-Protokoll & Fehleranalyse", title_style)]
+
+            meta_rows = [
+                ["Zeitpunkt", str(self.last_run_meta.get("timestamp") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))],
+                ["Quelle", str(self.last_run_meta.get("source") or self.source_var.get())],
+                ["Ziel", str(self.last_run_meta.get("target") or self.target_var.get())],
+                ["Befehl", str(self.last_run_meta.get("command") or "-")],
+                ["Exit-Code", str(self.last_run_meta.get("exit_code", "-"))],
+                ["Hinweis", str(self.last_run_meta.get("prep_note") or "-")],
+            ]
+            meta_tbl = Table(meta_rows, colWidths=[32 * mm, 146 * mm])
+            meta_tbl.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#e2e8f0")),
+                        ("BACKGROUND", (1, 0), (1, -1), colors.HexColor("#f8fafc")),
+                        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+                        ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
+                        ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("PADDING", (0, 0), (-1, -1), 5),
+                    ]
+                )
+            )
+            story.append(meta_tbl)
+            story.append(Spacer(1, 6 * mm))
+
+            if findings:
+                story.append(Paragraph("Fehlerdiagnose & praktische Tipps", h2_style))
+                for item in findings:
+                    block = (
+                        f"<b>{item['title']}</b><br/>"
+                        f"<b>Kurzbeschreibung:</b> {item['summary']}<br/>"
+                        f"<b>Mögliche Ursachen:</b> {item['causes']}<br/>"
+                        f"<b>Praktische Tipps:</b> {item['fixes']}"
+                    )
+                    story.append(Paragraph(block, body_style))
+                    story.append(Spacer(1, 3 * mm))
+            else:
+                story.append(
+                    Paragraph(
+                        "Keine Fehlercodes erkannt – der Durchlauf verlief ohne gemeldete Fehler.",
+                        body_style,
+                    )
+                )
+
+            story.append(Paragraph("Vollständiges Konsolen-Log", h2_style))
+            # Auf sinnvolle Länge begrenzen, damit PDF stabil bleibt
+            trimmed_log = log_text[-25000:] if len(log_text) > 25000 else log_text
+            story.append(Preformatted(trimmed_log, mono_style))
+
+            doc.build(story)
+            messagebox.showinfo("PDF erstellt", f"Protokoll wurde gespeichert unter:\n{out_path}")
+        except Exception as exc:
+            messagebox.showerror("PDF-Fehler", f"Konnte PDF nicht erzeugen:\n{exc}")
+
+    # ------------------------------------------------------------------
+    # Tab 2: Explorer, 2-Spalten-Umbenennen, Suchen, Packen/Entpacken/Zulassen
+    # ------------------------------------------------------------------
+    def _build_explorer_tab(self, parent: tk.Frame):
+        # 1. Verzeichnis + Suche
+        top_card = self._card(parent)
+        top_card.pack(fill="x", pady=(0, 6))
+
+        dir_row = tk.Frame(top_card, bg=self.bg_card)
+        dir_row.pack(fill="x", pady=(0, 6))
+
+        tk.Label(
+            dir_row,
+            text="Ordner:",
+            width=8,
+            anchor="w",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+
+        dir_entry = tk.Entry(
+            dir_row,
+            textvariable=self.explorer_dir_var,
+            bg=self.bg_input,
+            fg=self.fg_text,
+            relief="solid",
+            bd=1,
+            font=("Segoe UI", 9),
+        )
+        dir_entry.pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=3)
+        dir_entry.bind("<Return>", lambda _e: self.refresh_explorer_list())
+
+        self._make_btn(dir_row, "Ordner...", self.browse_explorer_dir).pack(side="left", padx=(0, 4))
+        self._make_btn(dir_row, "Aktualisieren", self.refresh_explorer_list).pack(side="left", padx=(0, 4))
+        self._make_btn(dir_row, "Als Quelle", self.send_explorer_dir_to_robocopy).pack(side="left")
+
+        search_row = tk.Frame(top_card, bg=self.bg_card)
+        search_row.pack(fill="x")
+
+        tk.Label(
+            search_row,
+            text="Suche:",
+            width=8,
+            anchor="w",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+
+        search_entry = tk.Entry(
+            search_row,
+            textvariable=self.search_query_var,
+            bg=self.bg_input,
+            fg=self.fg_text,
+            relief="solid",
+            bd=1,
+            font=("Segoe UI", 9),
+        )
+        search_entry.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=3)
+        search_entry.bind("<Return>", lambda _e: self.run_search())
+
+        tk.Radiobutton(
+            search_row,
+            text="Dateiname",
+            variable=self.search_mode_var,
+            value="name",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            selectcolor=self.bg_input,
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(0, 6))
+
+        tk.Radiobutton(
+            search_row,
+            text="Dateiinhalt",
+            variable=self.search_mode_var,
+            value="content",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            selectcolor=self.bg_input,
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(0, 8))
+
+        self._make_btn(
+            search_row,
+            "Suchen",
+            self.run_search,
+            bg=self.accent_primary,
+            fg="#ffffff",
+            active_bg=self.accent_primary_hover,
+        ).pack(side="left", padx=(0, 4))
+        self._make_btn(search_row, "Zurücksetzen", self.reset_search).pack(side="left")
+
+        # 2. Aktionsleiste für markierte Elemente + Haken
+        act_card = self._card(parent)
+        act_card.pack(fill="x", pady=(0, 6))
+
+        row_a = tk.Frame(act_card, bg=self.bg_card)
+        row_a.pack(fill="x", pady=(0, 4))
+
+        self._make_btn(row_a, "Aktiv umschalten", self.toggle_selected_active).pack(side="left", padx=(0, 6))
+        self._make_btn(
+            row_a,
+            "Öffnen / Starten (nur Aktiv)",
+            self.open_selected_active,
+            bg=self.accent_success,
+            fg="#ffffff",
+            active_bg=self.accent_success_hover,
+        ).pack(side="left", padx=(0, 6))
+        self._make_btn(row_a, "Massenumbenennung...", self.batch_rename_dialog).pack(side="left", padx=(0, 6))
+        self._make_btn(row_a, "Als ZIP packen...", self.zip_selected_items).pack(side="left", padx=(0, 6))
+        self._make_btn(row_a, "Auswahl entpacken", self.unzip_selected_items).pack(side="left", padx=(0, 6))
+        self._make_btn(row_a, "Zulassen anwenden", self.unblock_selected_items).pack(side="left")
+
+        row_b = tk.Frame(act_card, bg=self.bg_card)
+        row_b.pack(fill="x")
+
+        tk.Checkbutton(
+            row_b,
+            text="Haken 'Zulassen' (Zone.Identifier beim Entpacken/Verarbeiten entfernen)",
+            variable=self.unblock_var,
+            command=lambda: self.save_config(show_info=False),
+            bg=self.bg_card,
+            fg=self.fg_text,
+            selectcolor=self.bg_input,
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(0, 14))
+
+        tk.Checkbutton(
+            row_b,
+            text="ZIP automatisch im selben Ordner entpacken",
+            variable=self.auto_unzip_var,
+            command=lambda: self.save_config(show_info=False),
+            bg=self.bg_card,
+            fg=self.fg_text,
+            selectcolor=self.bg_input,
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(0, 14))
+
+        tk.Checkbutton(
+            row_b,
+            text="Backup-Files (<Name>_TTMMJJJJ_HHMM.zip)",
+            variable=self.backup_files_var,
+            command=lambda: self.save_config(show_info=False),
+            bg=self.bg_card,
+            fg=self.fg_text,
+            selectcolor=self.bg_input,
+            font=("Segoe UI", 9),
+        ).pack(side="left")
+
+        # 3. Tabelle mit 2-Spalten-Umbenennung ("Dateiname" | "Endung") & Datum
+        list_card = self._card(parent)
+        list_card.pack(fill="both", expand=True)
+
+        tk.Label(
+            list_card,
+            text="Ampel (🚦): 🔴 nur mit Admin | 🟡 Zulassen nötig | 🟢🔵 ungesichert (Archiv-Flag) | 🟢 frei  •  Doppelklick auf 'Aktiv' oder 'Dateiname'/'Endung'.",
+            bg=self.bg_card,
+            fg=self.fg_muted,
+            font=("Segoe UI", 8),
+            anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+
+        cols = ("active", "ampel", "name", "ext", "type", "modified", "created", "size")
+        self.tree = ttk.Treeview(list_card, columns=cols, show="headings", selectmode="extended")
+
+        headers = {
+            "active": "Aktiv",
+            "ampel": "🚦",
+            "name": "Dateiname",
+            "ext": "Endung",
+            "type": "Typ",
+            "modified": "Geändert",
+            "created": "Erstellt",
+            "size": "Größe",
+        }
+        for c in cols:
+            self.tree.heading(c, text=headers[c], command=lambda col=c: self._sort_by_column(col))
+            w = int(self.col_widths.get(c, 110))
+            anchor = "center" if c in ("active", "ampel", "ext", "type", "size") else "w"
+            self.tree.column(c, width=w, minwidth=45, anchor=anchor)
+
+        y_scroll = ttk.Scrollbar(list_card, orient="vertical", command=self.tree.yview)
+        x_scroll = ttk.Scrollbar(list_card, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+        list_card.rowconfigure(0, weight=1)
+        list_card.columnconfigure(0, weight=1)
+
+        self.tree.bind("<Double-1>", self._on_tree_double_click)
+        self.tree.bind("<ButtonRelease-1>", self._on_tree_release)
+
+    def _persist_col_widths(self):
+        if not hasattr(self, "tree"):
+            return
+        for c in ("active", "ampel", "name", "ext", "type", "modified", "created", "size"):
+            try:
+                self.col_widths[c] = int(self.tree.column(c, "width"))
+            except Exception:
+                pass
+
+    def _on_tree_release(self, _event=None):
+        self._persist_col_widths()
+
+    def _sort_by_column(self, col: str):
+        items = list(self.entries_by_iid.items())
+        reverse = getattr(self, f"_sort_rev_{col}", False)
+        setattr(self, f"_sort_rev_{col}", not reverse)
+
+        def key_fn(pair):
+            _iid, d = pair
+            if col == "active":
+                return 1 if d["active_flag"] else 0
+            if col == "ampel":
+                order = {"rot": 0, "gelb": 1, "halb": 2, "gruen": 3}
+                return order.get(d.get("ampel_key", "gruen"), 9)
+            if col == "size":
+                return d.get("size_bytes", 0)
+            return str(d.get(col, "")).lower()
+
+        items.sort(key=key_fn, reverse=reverse)
+        for idx, (iid, _d) in enumerate(items):
+            self.tree.move(iid, "", idx)
+
+    def browse_explorer_dir(self):
+        path = filedialog.askdirectory(
+            title="Explorer-Ordner wählen",
+            initialdir=self.explorer_dir_var.get() or None,
+        )
+        if path:
+            self.explorer_dir_var.set(os.path.normpath(path))
+            self.refresh_explorer_list()
+
+    def send_explorer_dir_to_robocopy(self):
+        folder = self.explorer_dir_var.get().strip()
+        if folder:
+            self.source_var.set(os.path.normpath(folder))
+            self.save_config(show_info=True)
+            messagebox.showinfo("Übernommen", f"Quelle in KopierDings gesetzt:\n{folder}")
+
+    def refresh_explorer_list(self, custom_paths: list[str] | None = None):
+        self._close_inline_editor(commit=False)
+        folder = self.explorer_dir_var.get().strip() or get_app_dir()
+        if custom_paths is None:
+            if not os.path.isdir(folder):
+                messagebox.showwarning("Ordner fehlt", f"Ordner existiert nicht:\n{folder}")
+                return
+            try:
+                names = sorted(os.listdir(folder), key=lambda s: s.lower())
+                paths = [os.path.join(folder, n) for n in names]
+            except Exception as exc:
+                messagebox.showerror("Lesefehler", f"Konnte Ordner nicht lesen:\n{exc}")
+                return
+            self.save_config(show_info=False)
+        else:
+            paths = custom_paths
+
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+        self.entries_by_iid.clear()
+
+        for idx, full_path in enumerate(paths):
+            if not os.path.exists(full_path):
+                continue
+            is_dir = os.path.isdir(full_path)
+            base_name = os.path.basename(full_path)
+            name_part, ext_part = split_name_and_ext(base_name, is_dir)
+
+            try:
+                st = os.stat(full_path)
+                mod_str = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+                cre_str = datetime.fromtimestamp(st.st_ctime).strftime("%Y-%m-%d %H:%M")
+                size_bytes = 0 if is_dir else st.st_size
+                size_str = "<DIR>" if is_dir else f"{size_bytes:,} B".replace(",", ".")
+            except Exception:
+                mod_str = "-"
+                cre_str = "-"
+                size_bytes = 0
+                size_str = "-"
+
+            ampel_key, ampel_sym = compute_ampel_status(full_path, is_dir)
+            iid = f"item_{idx}_{id(full_path)}"
+            rec = {
+                "path": full_path,
+                "ampel_key": ampel_key,
+                "ampel": ampel_sym,
+                "name": name_part,
+                "ext": ext_part,
+                "type": "Ordner" if is_dir else "Datei",
+                "is_dir": is_dir,
+                "active_flag": False,
+                "modified": mod_str,
+                "created": cre_str,
+                "size": size_str,
+                "size_bytes": size_bytes,
+            }
+            self.entries_by_iid[iid] = rec
+            self.tree.insert(
+                "",
+                "end",
+                iid=iid,
+                values=(
+                    "[ ]",
+                    rec["ampel"],
+                    rec["name"],
+                    rec["ext"],
+                    rec["type"],
+                    rec["modified"],
+                    rec["created"],
+                    rec["size"],
+                ),
+            )
+
+    def _sync_tree_row(self, iid: str):
+        rec = self.entries_by_iid.get(iid)
+        if not rec or not self.tree.exists(iid):
+            return
+        ampel_key, ampel_sym = compute_ampel_status(rec["path"], rec["is_dir"])
+        rec["ampel_key"] = ampel_key
+        rec["ampel"] = ampel_sym
+        self.tree.item(
+            iid,
+            values=(
+                "[x]" if rec["active_flag"] else "[ ]",
+                rec["ampel"],
+                rec["name"],
+                rec["ext"],
+                rec["type"],
+                rec["modified"],
+                rec["created"],
+                rec["size"],
+            ),
+        )
+
+    def toggle_selected_active(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        for iid in sel:
+            if iid in self.entries_by_iid:
+                self.entries_by_iid[iid]["active_flag"] = not self.entries_by_iid[iid]["active_flag"]
+                self._sync_tree_row(iid)
+
+    def open_selected_active(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Nichts markiert", "Bitte zuerst ein Element markieren.")
+            return
+
+        opened_any = False
+        for iid in sel:
+            rec = self.entries_by_iid.get(iid)
+            if not rec:
+                continue
+            if not rec["active_flag"]:
+                messagebox.showwarning(
+                    "Nicht als aktiv markiert",
+                    f"'{os.path.basename(rec['path'])}' ist nicht als 'Aktiv' markiert.\n"
+                    "Bitte zuerst 'Aktiv' setzen (Doppelklick auf 'Aktiv' oder 'Aktiv umschalten').",
+                )
+                continue
+
+            path = rec["path"]
+            if not os.path.exists(path):
+                messagebox.showerror("Nicht gefunden", f"Pfad existiert nicht mehr:\n{path}")
+                continue
+
+            try:
+                if os.name == "nt":
+                    os.startfile(path)  # type: ignore[attr-defined]
+                else:
+                    subprocess.Popen(["xdg-open", path])
+                opened_any = True
+            except Exception as exc:
+                messagebox.showerror("Startfehler", f"Konnte '{path}' nicht öffnen:\n{exc}")
+
+        if opened_any:
+            self.append_log(f"[Explorer] Aktive Elemente gestartet.\n")
+
+    def _on_tree_double_click(self, event):
+        self._close_inline_editor(commit=True)
+        region = self.tree.identify("region", event.x, event.y)
+        if region != "cell":
+            return
+
+        iid = self.tree.identify_row(event.y)
+        col_idx_str = self.tree.identify_column(event.x)  # z.B. "#1", "#2", "#3"
+        if not iid or not col_idx_str:
+            return
+
+        col_idx = int(col_idx_str.lstrip("#")) - 1
+        cols = ("active", "ampel", "name", "ext", "type", "modified", "created", "size")
+        if col_idx < 0 or col_idx >= len(cols):
+            return
+
+        col_id = cols[col_idx]
+        rec = self.entries_by_iid.get(iid)
+        if not rec:
+            return
+
+        if col_id == "active":
+            rec["active_flag"] = not rec["active_flag"]
+            self._sync_tree_row(iid)
+            return
+
+        if col_id in ("name", "ext"):
+            bbox = self.tree.bbox(iid, col_id)
+            if not bbox:
+                return
+            x, y, w, h = bbox
+            editor = tk.Entry(
+                self.tree,
+                bg="#fffbeb",
+                fg="#0f172a",
+                relief="solid",
+                bd=1,
+                font=("Segoe UI", 9),
+            )
+            editor.insert(0, rec[col_id])
+            editor.select_range(0, tk.END)
+            editor.focus_set()
+            editor.place(x=x, y=y, width=max(w, 60), height=h)
+
+            self._inline_editor = editor
+            self._inline_meta = (iid, col_id)
+            editor.bind("<Return>", lambda _e: self._close_inline_editor(commit=True))
+            editor.bind("<Escape>", lambda _e: self._close_inline_editor(commit=False))
+            editor.bind("<FocusOut>", lambda _e: self._close_inline_editor(commit=True))
+
+    def _close_inline_editor(self, commit: bool):
+        if self._inline_editor is None or self._inline_meta is None:
+            return
+        editor = self._inline_editor
+        iid, col_id = self._inline_meta
+        new_val = editor.get()
+        self._inline_editor = None
+        self._inline_meta = None
+        try:
+            editor.destroy()
+        except Exception:
+            pass
+
+        if not commit:
+            return
+
+        rec = self.entries_by_iid.get(iid)
+        if not rec:
+            return
+
+        proposed_name = new_val if col_id == "name" else rec["name"]
+        proposed_ext = new_val if col_id == "ext" else rec["ext"]
+        new_filename = join_name_and_ext(proposed_name, proposed_ext, rec["is_dir"])
+
+        if not new_filename:
+            messagebox.showwarning("Ungültiger Name", "Der Name darf nicht leer sein.")
+            return
+
+        old_path = rec["path"]
+        new_path = os.path.join(os.path.dirname(old_path), new_filename)
+        if os.path.normcase(old_path) == os.path.normcase(new_path):
+            # Ggf. nur Groß-/Kleinschreibung geändert
+            if old_path != new_path:
+                self._apply_rename(iid, old_path, new_path)
+            return
+
+        if os.path.exists(new_path):
+            dlg = ConflictDecisionDialog(self.root, new_filename, show_apply_all=False)
+            if dlg.choice == "cancel" or dlg.choice is None:
+                return
+            if dlg.choice == "rename_alt":
+                alt_dest = make_unique_alt_path(new_path)
+                try:
+                    os.rename(new_path, alt_dest)
+                except Exception as exc:
+                    messagebox.showerror("Fehler", f"Konnte bestehende Datei nicht in *_alt umbenennen:\n{exc}")
+                    return
+            elif dlg.choice == "overwrite":
+                try:
+                    if os.path.isdir(new_path):
+                        shutil.rmtree(new_path)
+                    else:
+                        os.remove(new_path)
+                except Exception as exc:
+                    messagebox.showerror("Fehler", f"Konnte Ziel nicht überschreiben:\n{exc}")
+                    return
+
+        self._apply_rename(iid, old_path, new_path)
+
+    def _apply_rename(self, iid: str, old_path: str, new_path: str):
+        try:
+            with self._admin_ctx():
+                os.rename(old_path, new_path)
+        except Exception as exc:
+            messagebox.showerror("Umbenennen fehlgeschlagen", f"Konnte nicht umbenennen:\n{exc}")
+            return
+
+        rec = self.entries_by_iid.get(iid)
+        if rec:
+            new_base = os.path.basename(new_path)
+            n_part, e_part = split_name_and_ext(new_base, rec["is_dir"])
+            rec["path"] = new_path
+            rec["name"] = n_part
+            rec["ext"] = e_part
+            self._sync_tree_row(iid)
+
+    def batch_rename_dialog(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Nichts markiert", "Bitte zuerst Elemente für die Massenumbenennung markieren.")
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("Massenumbenennung")
+        win.configure(bg=self.bg_card)
+        win.transient(self.root)
+        win.grab_set()
+
+        pad = {"padx": 12, "pady": 6}
+        tk.Label(win, text="Suchen (in Dateiname):", bg=self.bg_card, fg=self.fg_text).grid(
+            row=0, column=0, sticky="w", **pad
+        )
+        find_var = tk.StringVar()
+        tk.Entry(win, textvariable=find_var, width=32, bg=self.bg_input).grid(row=0, column=1, **pad)
+
+        tk.Label(win, text="Ersetzen durch:", bg=self.bg_card, fg=self.fg_text).grid(
+            row=1, column=0, sticky="w", **pad
+        )
+        repl_var = tk.StringVar()
+        tk.Entry(win, textvariable=repl_var, width=32, bg=self.bg_input).grid(row=1, column=1, **pad)
+
+        tk.Label(win, text="Präfix vorne:", bg=self.bg_card, fg=self.fg_text).grid(
+            row=2, column=0, sticky="w", **pad
+        )
+        prefix_var = tk.StringVar()
+        tk.Entry(win, textvariable=prefix_var, width=32, bg=self.bg_input).grid(row=2, column=1, **pad)
+
+        tk.Label(win, text="Suffix hinten:", bg=self.bg_card, fg=self.fg_text).grid(
+            row=3, column=0, sticky="w", **pad
+        )
+        suffix_var = tk.StringVar()
+        tk.Entry(win, textvariable=suffix_var, width=32, bg=self.bg_input).grid(row=3, column=1, **pad)
+
+        def apply_batch():
+            f_str = find_var.get()
+            r_str = repl_var.get()
+            pre = prefix_var.get()
+            suf = suffix_var.get()
+            win.destroy()
+
+            batch_mode: str | None = None
+            for iid in sel:
+                rec = self.entries_by_iid.get(iid)
+                if not rec:
+                    continue
+                base_n = rec["name"]
+                if f_str:
+                    base_n = base_n.replace(f_str, r_str)
+                base_n = f"{pre}{base_n}{suf}"
+                new_filename = join_name_and_ext(base_n, rec["ext"], rec["is_dir"])
+                if not new_filename:
+                    continue
+
+                old_p = rec["path"]
+                new_p = os.path.join(os.path.dirname(old_p), new_filename)
+                if os.path.normcase(old_p) == os.path.normcase(new_p):
+                    if old_p != new_p:
+                        self._apply_rename(iid, old_p, new_p)
+                    continue
+
+                if os.path.exists(new_p):
+                    if batch_mode is None:
+                        dlg = ConflictDecisionDialog(self.root, new_filename, show_apply_all=True)
+                        if dlg.choice == "cancel" or dlg.choice is None:
+                            return
+                        chosen = dlg.choice
+                        if dlg.apply_all_var.get():
+                            batch_mode = chosen
+                    else:
+                        chosen = batch_mode
+
+                    if chosen == "rename_alt":
+                        alt_p = make_unique_alt_path(new_p)
+                        try:
+                            os.rename(new_p, alt_p)
+                        except Exception as exc:
+                            messagebox.showerror("Fehler", f"Konnte '{new_p}' nicht in *_alt umbenennen:\n{exc}")
+                            return
+                    elif chosen == "overwrite":
+                        try:
+                            if os.path.isdir(new_p):
+                                shutil.rmtree(new_p)
+                            else:
+                                os.remove(new_p)
+                        except Exception as exc:
+                            messagebox.showerror("Fehler", f"Konnte '{new_p}' nicht überschreiben:\n{exc}")
+                            return
+
+                self._apply_rename(iid, old_p, new_p)
+
+        btn_f = tk.Frame(win, bg=self.bg_card)
+        btn_f.grid(row=4, column=0, columnspan=2, pady=(8, 12))
+        self._make_btn(
+            btn_f,
+            "Anwenden",
+            apply_batch,
+            bg=self.accent_primary,
+            fg="#ffffff",
+            active_bg=self.accent_primary_hover,
+        ).pack(side="left", padx=(0, 8))
+        self._make_btn(btn_f, "Abbrechen", win.destroy).pack(side="left")
+
+    def zip_selected_items(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Nichts markiert", "Bitte zuerst Ordner oder Dateien markieren.")
+            return
+
+        if self.backup_files_var.get():
+            first_rec = self.entries_by_iid.get(sel[0])
+            if not first_rec:
+                return
+            first_base = os.path.basename(os.path.normpath(first_rec["path"]))
+            # Bei Dateien Endung entfernen; bei Ordnern Namen ohne Endung verwenden
+            if first_rec["is_dir"]:
+                stem_name = first_base
+            else:
+                stem_name = os.path.splitext(first_base)[0] or first_base
+            ts_tag = datetime.now().strftime("%d%m%Y_%H%M")
+            zip_name = f"{stem_name}_{ts_tag}.zip"
+        else:
+            zip_name = simpledialog.askstring(
+                "ZIP-Paketname",
+                "Wie soll das ZIP-Archiv heißen (ohne oder mit .zip)?",
+                parent=self.root,
+            )
+            if not zip_name:
+                return
+
+            zip_name = zip_name.strip()
+            if not zip_name.lower().endswith(".zip"):
+                zip_name += ".zip"
+
+        base_dir = self.explorer_dir_var.get().strip() or os.path.dirname(
+            self.entries_by_iid[sel[0]]["path"]
+        )
+        out_zip = os.path.join(base_dir, zip_name)
+
+        try:
+            with self._admin_ctx(), pyzipfile.ZipFile(out_zip, "w", compression=pyzipfile.ZIP_DEFLATED) as zf:
+                for iid in sel:
+                    rec = self.entries_by_iid.get(iid)
+                    if not rec or not os.path.exists(rec["path"]):
+                        continue
+                    p = rec["path"]
+                    if os.path.isdir(p):
+                        root_parent = os.path.dirname(p)
+                        for r_dir, _dirs, files in os.walk(p):
+                            for fn in files:
+                                full_f = os.path.join(r_dir, fn)
+                                arc_n = os.path.relpath(full_f, root_parent)
+                                zf.write(full_f, arcname=arc_n)
+                    else:
+                        zf.write(p, arcname=os.path.basename(p))
+
+            if self.unblock_var.get():
+                unblock_file_zone_identifier(out_zip)
+
+            messagebox.showinfo("ZIP erstellt", f"Archiv erstellt:\n{out_zip}")
+            self.refresh_explorer_list()
+        except Exception as exc:
+            messagebox.showerror("ZIP-Fehler", f"Konnte ZIP nicht erstellen:\n{exc}")
+
+    def unzip_selected_items(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Nichts markiert", "Bitte zuerst eine ZIP-Datei markieren.")
+            return
+
+        done = 0
+        for iid in sel:
+            rec = self.entries_by_iid.get(iid)
+            if not rec or rec["is_dir"]:
+                continue
+            p = rec["path"]
+            if not p.lower().endswith(".zip"):
+                continue
+
+            if self.unblock_var.get():
+                unblock_file_zone_identifier(p)
+
+            dest_dir = os.path.dirname(p)
+            try:
+                with self._admin_ctx(), pyzipfile.ZipFile(p, "r") as zf:
+                    zf.extractall(dest_dir)
+                if self.unblock_var.get():
+                    for r_dir, _dirs, files in os.walk(dest_dir):
+                        for fn in files:
+                            unblock_file_zone_identifier(os.path.join(r_dir, fn))
+                done += 1
+            except Exception as exc:
+                messagebox.showerror("Entpackfehler", f"Fehler beim Entpacken von '{os.path.basename(p)}':\n{exc}")
+
+        if done:
+            messagebox.showinfo("Entpackt", f"{done} ZIP-Archiv(e) im selben Ordner entpackt.")
+            self.refresh_explorer_list()
+
+    def unblock_selected_items(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("Nichts markiert", "Bitte zuerst Dateien markieren.")
+            return
+
+        count = 0
+        for iid in sel:
+            rec = self.entries_by_iid.get(iid)
+            if not rec or rec["is_dir"]:
+                continue
+            with self._admin_ctx():
+                ok, _msg = unblock_file_zone_identifier(rec["path"])
+            if ok:
+                count += 1
+
+        for iid in sel:
+            self._sync_tree_row(iid)
+        messagebox.showinfo("Zulassen", f"Blockade-Attribut bei {count} Datei(en) geprüft/entfernt.")
+
+    def run_search(self):
+        query = self.search_query_var.get().strip()
+        if not query:
+            self.refresh_explorer_list()
+            return
+
+        root_dir = self.explorer_dir_var.get().strip()
+        if not os.path.isdir(root_dir):
+            messagebox.showwarning("Ordner fehlt", f"Ordner existiert nicht:\n{root_dir}")
+            return
+
+        mode = self.search_mode_var.get()
+        q_low = query.lower()
+        matches: list[str] = []
+
+        for r_dir, dirs, files in os.walk(root_dir):
+            if mode == "name":
+                for d in dirs:
+                    if q_low in d.lower():
+                        matches.append(os.path.join(r_dir, d))
+                for f in files:
+                    if q_low in f.lower():
+                        matches.append(os.path.join(r_dir, f))
+            else:
+                for f in files:
+                    fp = os.path.join(r_dir, f)
+                    try:
+                        if os.path.getsize(fp) > 25 * 1024 * 1024:
+                            continue
+                        with open(fp, "r", encoding="utf-8", errors="ignore") as fh:
+                            txt = fh.read()
+                        if q_low in txt.lower():
+                            matches.append(fp)
+                    except Exception:
+                        continue
+
+        self.refresh_explorer_list(custom_paths=matches)
+        if not matches:
+            messagebox.showinfo("Treffer", f"Keine Treffer für '{query}'.")
+
+    def reset_search(self):
+        self.search_query_var.set("")
+        self.refresh_explorer_list()
+
+
+    # ------------------------------------------------------------------
+    # Tab 3: Hardcore-Löschen
+    # ------------------------------------------------------------------
+    def _build_nuke_tab(self, parent: tk.Frame):
+        path_bar = tk.Frame(
+            parent,
+            bg=self.bg_card,
+            highlightbackground=self.border_subtle,
+            highlightthickness=1,
+            padx=10,
+            pady=6,
+        )
+        path_bar.pack(fill="x", pady=(0, 6))
+
+        tk.Label(
+            path_bar,
+            text="Lösch-Ordner:",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 6))
+
+        nuke_entry = tk.Entry(
+            path_bar,
+            textvariable=self.nuke_dir_var,
+            bg=self.bg_input,
+            fg=self.fg_text,
+            relief="solid",
+            bd=1,
+            font=("Segoe UI", 9),
+        )
+        nuke_entry.pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=3)
+        nuke_entry.bind("<Return>", lambda _e: self.set_nuke_path())
+
+        self._make_btn(path_bar, "Ordner...", self.browse_nuke_dir).pack(side="left", padx=(0, 6))
+        self._make_btn(
+            path_bar,
+            "Pfad festlegen",
+            self.set_nuke_path,
+            bg="#dc2626",
+            fg="#ffffff",
+            active_bg="#b91c1c",
+        ).pack(side="left")
+
+        ctrl = tk.Frame(parent, bg="#dc2626", padx=10, pady=9)
+        ctrl.pack(fill="x", pady=(0, 6))
+
+        self.nuke_select_all_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            ctrl,
+            text="Alle markieren",
+            variable=self.nuke_select_all_var,
+            command=self.toggle_select_all_nuke,
+            bg="#dc2626",
+            fg="#ffffff",
+            activebackground="#dc2626",
+            activeforeground="#ffffff",
+            selectcolor="#991b1b",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 14))
+
+        self.nuke_kill_locks_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            ctrl,
+            text="Blockierende Programme vorher suchen & beenden",
+            variable=self.nuke_kill_locks_var,
+            bg="#dc2626",
+            fg="#ffffff",
+            activebackground="#dc2626",
+            activeforeground="#ffffff",
+            selectcolor="#991b1b",
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(0, 12))
+
+        tk.Button(
+            ctrl,
+            text="Aktualisieren",
+            command=self.refresh_nuke_list,
+            bg="#f8fafc",
+            fg="#0f172a",
+            activebackground="#e2e8f0",
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(0, 6))
+
+        self.btn_hardcore_delete = tk.Button(
+            ctrl,
+            text="Hardcore-löschen",
+            command=self.execute_nuke_delete,
+            bg="#ffffff",
+            fg="#b91c1c",
+            activebackground="#fee2e2",
+            activeforeground="#991b1b",
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.btn_hardcore_delete.pack(side="right")
+
+        self.delete_progress = ModernProgressRow(
+            parent,
+            stop_command=self.cancel_nuke_delete,
+            active_color="#dc2626",
+            done_color="#000000",
+            idle_text="Löschstatus: Bereit",
+            bg=self.bg_card,
+        )
+        self.delete_progress.pack(fill="x", pady=(0, 6))
+
+        list_wrap = tk.Frame(
+            parent,
+            bg=self.bg_card,
+            highlightbackground=self.border_subtle,
+            highlightthickness=1,
+            padx=10,
+            pady=8,
+        )
+        list_wrap.pack(fill="both", expand=True)
+
+        cols = ("mark", "ampel", "name", "type", "path")
+        self.nuke_tree = ttk.Treeview(list_wrap, columns=cols, show="headings", selectmode="extended")
+        self.nuke_tree.heading("mark", text="Auswahl")
+        self.nuke_tree.heading("ampel", text="🚦")
+        self.nuke_tree.heading("name", text="Name")
+        self.nuke_tree.heading("type", text="Typ")
+        self.nuke_tree.heading("path", text="Pfad")
+        self.nuke_tree.column("mark", width=78, anchor="center")
+        self.nuke_tree.column("ampel", width=54, anchor="center")
+        self.nuke_tree.column("name", width=260, anchor="w")
+        self.nuke_tree.column("type", width=80, anchor="center")
+        self.nuke_tree.column("path", width=520, anchor="w")
+
+        y_sc = ttk.Scrollbar(list_wrap, orient="vertical", command=self.nuke_tree.yview)
+        self.nuke_tree.configure(yscrollcommand=y_sc.set)
+        self.nuke_tree.pack(side="left", fill="both", expand=True)
+        y_sc.pack(side="right", fill="y")
+
+        self.nuke_items: dict[str, dict] = {}
+        self.nuke_tree.bind("<Double-1>", self._on_nuke_double_click)
+
+
+    def browse_nuke_dir(self):
+        path = filedialog.askdirectory(
+            title="Lösch-Ordner festlegen",
+            initialdir=self.nuke_dir_var.get() or None,
+        )
+        if path:
+            self.nuke_dir_var.set(os.path.normpath(path))
+            self.set_nuke_path()
+
+    def set_nuke_path(self):
+        folder = self.nuke_dir_var.get().strip().strip('"') or get_app_dir()
+        self.nuke_dir_var.set(os.path.normpath(folder))
+        self.save_config(show_info=False)
+        self.refresh_nuke_list()
+
+    def refresh_nuke_list(self):
+        if not hasattr(self, "nuke_tree"):
+            return
+        self.nuke_select_all_var.set(False)
+        for row in self.nuke_tree.get_children():
+            self.nuke_tree.delete(row)
+        self.nuke_items.clear()
+
+        folder = self.nuke_dir_var.get().strip().strip('"') or get_app_dir()
+        if not os.path.isdir(folder):
+            return
+        try:
+            names = sorted(os.listdir(folder), key=lambda s: s.lower())
+        except Exception:
+            return
+
+        for idx, name in enumerate(names):
+            full_p = os.path.join(folder, name)
+            iid = f"nuke_{idx}"
+            is_d = os.path.isdir(full_p)
+            _ak, asym = compute_ampel_status(full_p, is_d)
+            rec = {
+                "checked": False,
+                "ampel": asym,
+                "name": name,
+                "type": "Ordner" if is_d else "Datei",
+                "path": full_p,
+            }
+            self.nuke_items[iid] = rec
+            self.nuke_tree.insert("", "end", iid=iid, values=("[ ]", rec["ampel"], rec["name"], rec["type"], rec["path"]))
+
+    def toggle_select_all_nuke(self):
+        state = bool(self.nuke_select_all_var.get())
+        for iid, rec in self.nuke_items.items():
+            rec["checked"] = state
+            if self.nuke_tree.exists(iid):
+                self.nuke_tree.item(
+                    iid,
+                    values=("[x]" if state else "[ ]", rec["ampel"], rec["name"], rec["type"], rec["path"]),
+                )
+
+    def _on_nuke_double_click(self, event):
+        iid = self.nuke_tree.identify_row(event.y)
+        if iid and iid in self.nuke_items:
+            rec = self.nuke_items[iid]
+            rec["checked"] = not rec["checked"]
+            self.nuke_tree.item(
+                iid,
+                values=("[x]" if rec["checked"] else "[ ]", rec["ampel"], rec["name"], rec["type"], rec["path"]),
+            )
+
+    def cancel_nuke_delete(self):
+        self._nuke_cancel_requested = True
+        self.delete_progress.set_status("Abbruch wird ausgeführt...")
+        self.append_log("[Hardcore-Löschen] Not-Abbruch über Stopschild angefordert.\n")
+
+    def execute_nuke_delete(self):
+        if getattr(self, "_nuke_worker_running", False):
+            return
+        if not self._confirm_hardcore_action():
+            return
+        targets = [rec["path"] for rec in self.nuke_items.values() if rec["checked"]]
+        if not targets:
+            return
+
+        self._nuke_cancel_requested = False
+        self._nuke_worker_running = True
+        self.btn_hardcore_delete.configure(state="disabled")
+        total = len(targets)
+        kill_locks = bool(self.nuke_kill_locks_var.get())
+        self.delete_progress.start(f"Lösche 0 / {total}...", determinate=True)
+
+        def _nuke_worker():
+            aborted = False
+            with self._admin_ctx():
+                for idx, p in enumerate(targets, start=1):
+                    if self._nuke_cancel_requested:
+                        aborted = True
+                        break
+                    self.root.after(
+                        0,
+                        self.delete_progress.set_progress,
+                        (idx - 1) / total,
+                        f"Lösche {idx} / {total}: {os.path.basename(p)}",
+                    )
+                    ok, info = hardcore_delete_path(
+                        p,
+                        kill_locks=kill_locks,
+                        log_cb=lambda msg: self.root.after(0, self.append_log, msg),
+                    )
+                    status = "OK" if ok else "FEHLER"
+                    self.root.after(0, self.append_log, f"[Hardcore-Löschen {status}] {p} -> {info}\n")
+                    self.root.after(
+                        0,
+                        self.delete_progress.set_progress,
+                        idx / total,
+                        f"Gelöscht {idx} / {total}",
+                    )
+            self.root.after(0, self._on_nuke_finished, aborted, total)
+
+        threading.Thread(target=_nuke_worker, daemon=True).start()
+
+    def _on_nuke_finished(self, aborted: bool, total: int):
+        self._nuke_worker_running = False
+        self.btn_hardcore_delete.configure(state="normal")
+        if aborted:
+            self.delete_progress.reset()
+        else:
+            self.delete_progress.finish(f"Löschvorgang fertig ({total})", hold_ms=3000)
+        self.refresh_nuke_list()
+        self.refresh_explorer_list()
+
+    def _admin_ctx(self) -> AdminImpersonationContext:
+        return AdminImpersonationContext(
+            bool(self.admin_enabled_var.get()),
+            self.admin_user_var.get(),
+            self.admin_pass_var.get(),
+        )
+
+    def _has_admin_creds(self) -> bool:
+        return bool(
+            self.admin_enabled_var.get()
+            and self.admin_user_var.get().strip()
+            and self.admin_pass_var.get()
+        )
+
+    def _toggle_admin_fields(self):
+        enabled = bool(self.admin_enabled_var.get())
+        state = "normal" if enabled else "disabled"
+        for w in (self.entry_admin_user, self.entry_admin_pass, self.btn_eye_pass, self.btn_apply_admin):
+            w.configure(state=state)
+        if not enabled:
+            self._clear_admin_credentials(keep_checkbox=False)
+        else:
+            self.lbl_admin_status.configure(text="Aktiv für Sitzung – wird beim Beenden gelöscht")
+
+    def _toggle_password_visibility(self):
+        if not self.admin_enabled_var.get():
+            return
+        currently_hidden = self.entry_admin_pass.cget("show") == "*"
+        self.entry_admin_pass.configure(show="" if currently_hidden else "*")
+        self.btn_eye_pass.configure(text="🙈" if currently_hidden else "👁")
+
+    def _clear_admin_credentials(self, keep_checkbox: bool = True):
+        # Überschreibt Strings im Speicher und leert Variablen vollständig
+        try:
+            u = self.admin_user_var.get()
+            p = self.admin_pass_var.get()
+            if u:
+                self.admin_user_var.set(" " * len(u))
+            if p:
+                self.admin_pass_var.set(" " * len(p))
+        except Exception:
+            pass
+        if os.name == "nt" and getattr(self, "_added_cmdkey_servers", None):
+            for srv in list(self._added_cmdkey_servers):
+                subprocess.run(
+                    ["cmdkey", f"/delete:{srv}"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            self._added_cmdkey_servers.clear()
+        self.admin_elevated_session = False
+        self.admin_user_var.set("")
+        self.admin_pass_var.set("")
+        self.entry_admin_pass.configure(show="*")
+        self.btn_eye_pass.configure(text="👁")
+        if not keep_checkbox:
+            self.admin_enabled_var.set(False)
+            self.lbl_admin_status.configure(text="Deaktiviert")
+
+    def apply_admin_elevation(self):
+        if not self.admin_enabled_var.get():
+            return
+        user = self.admin_user_var.get().strip()
+        pwd = self.admin_pass_var.get()
+        if not user:
+            messagebox.showwarning("Benutzer fehlt", "Bitte einen Admin-Benutzernamen eintragen.")
+            return
+
+        # Bei Netzwerkpfaden (UNC \server\share) ggf. Sitzungs-Credentials hinterlegen
+        if os.name == "nt" and pwd:
+            for candidate_path in (self.source_var.get().strip(), self.target_var.get().strip(), self.explorer_dir_var.get().strip()):
+                if candidate_path.startswith("\\"):
+                    parts = candidate_path.lstrip("\\").split("\\")
+                    if parts and parts[0]:
+                        server = parts[0]
+                        self._added_cmdkey_servers.add(server)
+                        subprocess.run(
+                            ["cmdkey", f"/add:{server}", f"/user:{user}", f"/pass:{pwd}"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            creationflags=subprocess.CREATE_NO_WINDOW,
+                        )
+
+        with self._admin_ctx() as ctx:
+            logon_ok = ctx._impersonated
+
+        self.admin_elevated_session = True
+        if logon_ok or os.name != "nt":
+            self.lbl_admin_status.configure(
+                text=f"Admin aktiv ({user}) – gilt lokal & im Netz bis Beenden"
+            )
+            self.append_log(
+                f"[Admin] Konto '{user}' bestätigt und für lokale sowie Netzwerk-Operationen aktiviert "
+                "(wird beim Beenden entfernt).\n"
+            )
+        else:
+            self.lbl_admin_status.configure(
+                text=f"Admin hinterlegt ({user}) – wird beim Beenden gelöscht"
+            )
+            self.append_log(
+                f"[Admin] Zugangsdaten für '{user}' hinterlegt (bei Datei- und Prozessaufrufen aktiv, "
+                "wird beim Beenden entfernt).\n"
+            )
+
+    def _is_windows_admin(self) -> bool:
+        if os.name != "nt":
+            return True
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+
+    def _on_close_app(self):
+        # Beim Beenden Zugangsdaten sicher aus dem Speicher entfernen (und niemals in Registry schreiben)
+        self._clear_admin_credentials(keep_checkbox=False)
+        try:
+            self.save_config(show_info=False)
+        except Exception:
+            pass
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = RobocopyWorkbench(root)
+    root.mainloop()
