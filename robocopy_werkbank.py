@@ -30,6 +30,14 @@ def get_app_dir() -> str:
 APP_ICON_PNG_B64 = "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"
 
 
+AMPEL_DOT_B64 = {
+    "rot": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAdklEQVR4nGNgoBAw4pKol5X9j8xvfPwYq1oWXBpjOTlRJaDi6AahcOplZf9jaEQDi79/RzGEiRTNMJche48Jn2JiABMptmNzBXVcMPAGND5+zLj4+3eiNSFHJfW8QKwr0BMSRvrGlZRhhuNNytgMQnYhQeeRAwAefzfDHeW92wAAAABJRU5ErkJggg==",
+    "gelb": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAdklEQVR4nGNgoBAw4pJo9eX7j8yv3vwJq1oWXBpT036hyUDE0Q1C4bT68v3H1IgKZs9iQzGEiRTNMJche48Jn2JiABMptmNzBXVcMPAGVG/+xDh7FhvRmpCjknpeINYV6AkJI33jSsoww/EmZWwGIbuQoPPIAQCMwDjtOYLavAAAAABJRU5ErkJggg==",
+    "halb": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAApklEQVR4nGNgoBAw4pLgF9fagsz/+PKaDzZ1LLg0svcoeKOIlzBswWYQigv4xbW2oGtEBz9LHmxFNoSJFM0MDAwMn3PneiN7jwmfYnTw5mEthhgTsbYja0Z2BVEuwGYzigvI1UzQAEKa4QZ8fHnN52fJg63EauadnAyPSqwuIMZmGMBISJ9z5+KNDWTbMQyAGcLAAIkqdI0MDASSMjaDYABXZqIYAADgwkuj/HBRBQAAAABJRU5ErkJggg==",
+    "gruen": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAeElEQVR4nGNgoBAw4pIQCdb9j8x/s/YyVrUsuDQyBciiijMw/MdmEApHJFj3P7pGdPBvw2MUQ5hI0QxzGbL3mPApJgYwkWI7NldQxwUDb8CbtZcZ/214TLQm5KiknheIdQV6QsJI37iSMsxwvEkZm0HILiToPHIAAKgrN53N1/iYAAAAAElFTkSuQmCC",
+}
+
+
 REG_PATH = r"Software\CopyDings"
 REG_VALUE = "ConfigJson"
 
@@ -153,19 +161,19 @@ def is_archive_flag_set(path: str) -> bool:
 
 def compute_ampel_status(path: str, is_dir: bool) -> tuple[str, str]:
     """
-    Liefert (status_key, symbol) für die Ampel-Spalte:
+    Liefert (status_key, label_text) für die Ampel-Spalte:
     - rot: nur mit Admin veränder-/löschbar
     - gelb: Datei muss 'zugelassen' werden (Zone.Identifier vorhanden)
     - halb: Datei wurde noch nie gesichert (Archiv-Flag gesetzt)
     - gruen: nichts davon trifft zu
     """
     if requires_admin_to_modify(path):
-        return "rot", "● ROT"
+        return "rot", ""
     if not is_dir and has_zone_identifier(path):
-        return "gelb", "● GELB"
+        return "gelb", ""
     if not is_dir and is_archive_flag_set(path):
-        return "halb", "◐ GRÜN/BLAU"
-    return "gruen", "● GRÜN"
+        return "halb", ""
+    return "gruen", ""
 
 
 def analyze_robocopy_failure(exit_code: int, log_text: str) -> list[dict]:
@@ -1156,6 +1164,12 @@ class RobocopyWorkbench:
             self.root.iconphoto(True, self._app_icon_img)
         except Exception:
             pass
+        self._ampel_icons: dict[str, tk.PhotoImage] = {}
+        for k, b64_val in AMPEL_DOT_B64.items():
+            try:
+                self._ampel_icons[k] = tk.PhotoImage(data=b64_val)
+            except Exception:
+                pass
 
         self.config_data: dict = self._load_config()
 
@@ -2502,14 +2516,41 @@ class RobocopyWorkbench:
         list_card = self._card(parent)
         list_card.pack(fill="both", expand=True)
 
+        legend_bar = tk.Frame(list_card, bg=self.bg_card)
+        legend_bar.pack(fill="x", pady=(0, 4))
+
         tk.Label(
-            list_card,
-            text="Ampel (🚦): 🔴 nur mit Admin | 🟡 Zulassen nötig | 🟢🔵 ungesichert (Archiv-Flag) | 🟢 frei  •  Doppelklick auf 'Aktiv' oder 'Dateiname'/'Endung'.",
+            legend_bar,
+            text="Ampel:",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", padx=(0, 6))
+
+        for dot_key, desc_txt, col_fg in (
+            ("rot", "nur mit Admin", "#b91c1c"),
+            ("gelb", "Zulassen nötig", "#b45309"),
+            ("halb", "ungesichert (Archiv-Flag)", "#0369a1"),
+            ("gruen", "frei", "#15803d"),
+        ):
+            ico = self._ampel_icons.get(dot_key)
+            if ico is not None:
+                tk.Label(legend_bar, image=ico, bg=self.bg_card).pack(side="left", padx=(0, 2))
+            tk.Label(
+                legend_bar,
+                text=desc_txt,
+                bg=self.bg_card,
+                fg=col_fg,
+                font=("Segoe UI", 8, "bold"),
+            ).pack(side="left", padx=(0, 10))
+
+        tk.Label(
+            legend_bar,
+            text="•  Klick auf ☑ schaltet frei  •  Doppelklick auf Dateiname/Endung benennt um",
             bg=self.bg_card,
             fg=self.fg_muted,
             font=("Segoe UI", 8),
-            anchor="w",
-        ).pack(fill="x", pady=(0, 4))
+        ).pack(side="left")
 
         grid_wrap = tk.Frame(list_card, bg=self.bg_card)
         grid_wrap.pack(fill="both", expand=True)
@@ -2656,13 +2697,73 @@ class RobocopyWorkbench:
                 "size_bytes": size_bytes,
             }
             self.entries_by_iid[iid] = rec
-            self.tree.insert(
-                "",
-                "end",
-                iid=iid,
+            dot_ico = self._ampel_icons.get(ampel_key)
+            if dot_ico is not None:
+                self.tree.insert(
+                    "",
+                    "end",
+                    iid=iid,
+                    image=dot_ico,
+                    tags=(f"ampel_{ampel_key}",),
+                    values=(
+                        "☐",
+                        "",
+                        rec["name"],
+                        rec["ext"],
+                        rec["type"],
+                        rec["modified"],
+                        rec["created"],
+                        rec["size"],
+                    ),
+                )
+            else:
+                self.tree.insert(
+                    "",
+                    "end",
+                    iid=iid,
+                    tags=(f"ampel_{ampel_key}",),
+                    values=(
+                        "☐",
+                        rec["ampel"],
+                        rec["name"],
+                        rec["ext"],
+                        rec["type"],
+                        rec["modified"],
+                        rec["created"],
+                        rec["size"],
+                    ),
+                )
+
+    def _sync_tree_row(self, iid: str):
+        rec = self.entries_by_iid.get(iid)
+        if not rec or not self.tree.exists(iid):
+            return
+        ampel_key, ampel_sym = compute_ampel_status(rec["path"], rec["is_dir"])
+        rec["ampel_key"] = ampel_key
+        rec["ampel"] = ampel_sym
+        dot_ico = self._ampel_icons.get(ampel_key)
+        if dot_ico is not None:
+            self.tree.item(
+                iid,
+                image=dot_ico,
                 tags=(f"ampel_{ampel_key}",),
                 values=(
-                    "☐",
+                    "☑" if rec["active_flag"] else "☐",
+                    "",
+                    rec["name"],
+                    rec["ext"],
+                    rec["type"],
+                    rec["modified"],
+                    rec["created"],
+                    rec["size"],
+                ),
+            )
+        else:
+            self.tree.item(
+                iid,
+                tags=(f"ampel_{ampel_key}",),
+                values=(
+                    "☑" if rec["active_flag"] else "☐",
                     rec["ampel"],
                     rec["name"],
                     rec["ext"],
@@ -2672,28 +2773,6 @@ class RobocopyWorkbench:
                     rec["size"],
                 ),
             )
-
-    def _sync_tree_row(self, iid: str):
-        rec = self.entries_by_iid.get(iid)
-        if not rec or not self.tree.exists(iid):
-            return
-        ampel_key, ampel_sym = compute_ampel_status(rec["path"], rec["is_dir"])
-        rec["ampel_key"] = ampel_key
-        rec["ampel"] = ampel_sym
-        self.tree.item(
-            iid,
-            tags=(f"ampel_{ampel_key}",),
-            values=(
-                "☑" if rec["active_flag"] else "☐",
-                rec["ampel"],
-                rec["name"],
-                rec["ext"],
-                rec["type"],
-                rec["modified"],
-                rec["created"],
-                rec["size"],
-            ),
-        )
 
     def toggle_selected_active(self):
         sel = self.tree.selection()
