@@ -2344,10 +2344,19 @@ class RobocopyWorkbench:
         if os.path.isfile(norm_source):
             cmd = ["robocopy", os.path.dirname(norm_source), norm_target, os.path.basename(norm_source)]
         else:
-            cmd = ["robocopy", norm_source, norm_target]
+            # Wenn ein Quellordner angegeben ist und /MIR nicht aktiv ist, kopieren wir den Ordner
+            # als Unterordner <Ziel>\<Quellordnername> (inkl. Unterordner /E), damit der Ordner
+            # als solcher mitsamt Inhalt sauber im Ziel ankommt und nicht nur seine Einzeldateien ins Ziel gekippt werden.
+            src_name = os.path.basename(norm_source)
+            effective_folder_target = (
+                norm_target
+                if (self.opt_mir_var.get() or not src_name or os.path.basename(norm_target).lower() == src_name.lower())
+                else os.path.join(norm_target, src_name)
+            )
+            cmd = ["robocopy", norm_source, effective_folder_target]
             if depth_val > 0:
                 cmd.extend(["/E", f"/LEV:{depth_val}"])
-            elif self.opt_e_var.get() or self.opt_create_var.get():
+            else:
                 cmd.append("/E")
 
         if self.opt_create_var.get():
@@ -2481,7 +2490,13 @@ class RobocopyWorkbench:
                             if self.cancel_requested:
                                 code = -9
                                 break
-                            dst_dir = os.path.join(norm_tgt, d_name) if rel == "." else os.path.join(norm_tgt, rel, d_name)
+                            src_folder_name = os.path.basename(norm_src)
+                            tree_root_tgt = (
+                                norm_tgt
+                                if (not src_folder_name or os.path.basename(norm_tgt).lower() == src_folder_name.lower())
+                                else os.path.join(norm_tgt, src_folder_name)
+                            )
+                            dst_dir = os.path.join(tree_root_tgt, d_name) if rel == "." else os.path.join(tree_root_tgt, rel, d_name)
                             try:
                                 if not os.path.exists(dst_dir):
                                     os.makedirs(dst_dir, exist_ok=True)
