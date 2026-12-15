@@ -2590,11 +2590,46 @@ class RobocopyWorkbench:
         if self.active_process is not None:
             self._kill_process_tree(self.active_process)
 
+    def _append_clean_summary_to_log(self):
+        raw = self.get_log_text()
+        if not raw:
+            return
+        lines = raw.splitlines()
+        parsed_rows: list[tuple[str, list[str]]] = []
+        for ln in lines:
+            s = ln.lstrip()
+            for label in ("Verzeich.:", "Dateien:", "Bytes:"):
+                if s.startswith(label):
+                    rest = s[len(label):].strip()
+                    parts = rest.split()
+                    if len(parts) >= 5:
+                        # Robocopy: Insgesamt, Kopiert, Übersprungen, Keine Übereinstimmung, FEHLER, [Extras]
+                        ins = parts[0]
+                        kop = parts[1]
+                        ueb = parts[2]
+                        kei = parts[3]
+                        feh = parts[4]
+                        ext = parts[5] if len(parts) >= 6 else "0"
+                        parsed_rows.append((label, [ins, kop, ueb, kei, feh, ext]))
+        if not parsed_rows:
+            return
+        clean_lines = [
+            "\n[Klartext-Auswertung]",
+            f"{'Bereich':<12} {'Insgesamt':>10} {'Kopiert':>10} {'Überspr.':>10} {'Keine Üb.':>10} {'FEHLER':>8} {'Extras':>8}",
+            "-" * 76,
+        ]
+        for lbl, vals in parsed_rows:
+            clean_lines.append(
+                f"{lbl:<12} {vals[0]:>10} {vals[1]:>10} {vals[2]:>10} {vals[3]:>10} {vals[4]:>8} {vals[5]:>8}"
+            )
+        self.append_log("\n".join(clean_lines) + "\n")
+
     def _on_robocopy_finished(self, return_code: int):
         self.btn_run.configure(state="normal")
         self.btn_cancel.configure(state="disabled")
         self.last_run_meta["exit_code"] = return_code
         self.last_run_meta["cancelled"] = self.cancel_requested
+        self._append_clean_summary_to_log()
 
         if self.cancel_requested:
             self.append_log("--- Abgebrochen (Prozess gestoppt) ---\n")
