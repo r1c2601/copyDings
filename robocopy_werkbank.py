@@ -160,12 +160,12 @@ def compute_ampel_status(path: str, is_dir: bool) -> tuple[str, str]:
     - gruen: nichts davon trifft zu
     """
     if requires_admin_to_modify(path):
-        return "rot", "🔴"
+        return "rot", "● ROT"
     if not is_dir and has_zone_identifier(path):
-        return "gelb", "🟡"
+        return "gelb", "● GELB"
     if not is_dir and is_archive_flag_set(path):
-        return "halb", "🟢🔵"
-    return "gruen", "🟢"
+        return "halb", "◐ GRÜN/BLAU"
+    return "gruen", "● GRÜN"
 
 
 def analyze_robocopy_failure(exit_code: int, log_text: str) -> list[dict]:
@@ -2516,9 +2516,13 @@ class RobocopyWorkbench:
 
         cols = ("active", "ampel", "name", "ext", "type", "modified", "created", "size")
         self.tree = ttk.Treeview(grid_wrap, columns=cols, show="headings", selectmode="extended")
+        self.tree.tag_configure("ampel_rot", foreground="#b91c1c")
+        self.tree.tag_configure("ampel_gelb", foreground="#b45309")
+        self.tree.tag_configure("ampel_halb", foreground="#0369a1")
+        self.tree.tag_configure("ampel_gruen", foreground="#15803d")
 
         headers = {
-            "active": "Aktiv",
+            "active": "☑",
             "ampel": "🚦",
             "name": "Dateiname",
             "ext": "Endung",
@@ -2543,6 +2547,7 @@ class RobocopyWorkbench:
         grid_wrap.rowconfigure(0, weight=1)
         grid_wrap.columnconfigure(0, weight=1)
 
+        self.tree.bind("<Button-1>", self._on_tree_single_click, add="+")
         self.tree.bind("<Double-1>", self._on_tree_double_click)
         self.tree.bind("<ButtonRelease-1>", self._on_tree_release)
 
@@ -2655,8 +2660,9 @@ class RobocopyWorkbench:
                 "",
                 "end",
                 iid=iid,
+                tags=(f"ampel_{ampel_key}",),
                 values=(
-                    "[ ]",
+                    "☐",
                     rec["ampel"],
                     rec["name"],
                     rec["ext"],
@@ -2676,8 +2682,9 @@ class RobocopyWorkbench:
         rec["ampel"] = ampel_sym
         self.tree.item(
             iid,
+            tags=(f"ampel_{ampel_key}",),
             values=(
-                "[x]" if rec["active_flag"] else "[ ]",
+                "☑" if rec["active_flag"] else "☐",
                 rec["ampel"],
                 rec["name"],
                 rec["ext"],
@@ -2732,6 +2739,15 @@ class RobocopyWorkbench:
 
         if opened_any:
             self.append_log(f"[Explorer] Aktive Elemente gestartet.\n")
+
+    def _on_tree_single_click(self, event):
+        if self.tree.identify("region", event.x, event.y) != "cell":
+            return
+        if self.tree.identify_column(event.x) == "#1":
+            iid = self.tree.identify_row(event.y)
+            if iid and iid in self.entries_by_iid:
+                self.entries_by_iid[iid]["active_flag"] = not self.entries_by_iid[iid]["active_flag"]
+                self._sync_tree_row(iid)
 
     def _on_tree_double_click(self, event):
         self._close_inline_editor(commit=True)
@@ -2965,10 +2981,19 @@ class RobocopyWorkbench:
         ).pack(side="left", padx=(0, 8))
         self._make_btn(btn_f, "Abbrechen", win.destroy).pack(side="left")
 
+    def _get_checked_or_selected_iids(self) -> tuple[str, ...]:
+        checked = tuple(
+            iid for iid in self.tree.get_children()
+            if self.entries_by_iid.get(iid, {}).get("active_flag")
+        )
+        if checked:
+            return checked
+        return self.tree.selection()
+
     def zip_selected_items(self):
-        sel = self.tree.selection()
+        sel = self._get_checked_or_selected_iids()
         if not sel:
-            messagebox.showinfo("Nichts markiert", "Bitte zuerst Ordner oder Dateien markieren.")
+            messagebox.showinfo("Nichts markiert", "Bitte zuerst Ordner oder Dateien anhaken oder markieren.")
             return
 
         if self.backup_files_var.get():
@@ -3253,6 +3278,10 @@ class RobocopyWorkbench:
 
         cols = ("mark", "ampel", "name", "type", "path")
         self.nuke_tree = ttk.Treeview(list_wrap, columns=cols, show="headings", selectmode="extended")
+        self.nuke_tree.tag_configure("ampel_rot", foreground="#b91c1c")
+        self.nuke_tree.tag_configure("ampel_gelb", foreground="#b45309")
+        self.nuke_tree.tag_configure("ampel_halb", foreground="#0369a1")
+        self.nuke_tree.tag_configure("ampel_gruen", foreground="#15803d")
         self.nuke_tree.heading("mark", text="Auswahl")
         self.nuke_tree.heading("ampel", text="🚦")
         self.nuke_tree.heading("name", text="Name")
@@ -3270,6 +3299,7 @@ class RobocopyWorkbench:
         y_sc.pack(side="right", fill="y")
 
         self.nuke_items: dict[str, dict] = {}
+        self.nuke_tree.bind("<Button-1>", self._on_nuke_single_click, add="+")
         self.nuke_tree.bind("<Double-1>", self._on_nuke_double_click)
 
 
@@ -3308,7 +3338,7 @@ class RobocopyWorkbench:
             full_p = os.path.join(folder, name)
             iid = f"nuke_{idx}"
             is_d = os.path.isdir(full_p)
-            _ak, asym = compute_ampel_status(full_p, is_d)
+            ak, asym = compute_ampel_status(full_p, is_d)
             rec = {
                 "checked": False,
                 "ampel": asym,
@@ -3317,7 +3347,7 @@ class RobocopyWorkbench:
                 "path": full_p,
             }
             self.nuke_items[iid] = rec
-            self.nuke_tree.insert("", "end", iid=iid, values=("[ ]", rec["ampel"], rec["name"], rec["type"], rec["path"]))
+            self.nuke_tree.insert("", "end", iid=iid, tags=(f"ampel_{ak}",), values=("☐", rec["ampel"], rec["name"], rec["type"], rec["path"]))
 
     def toggle_select_all_nuke(self):
         state = bool(self.nuke_select_all_var.get())
@@ -3326,7 +3356,20 @@ class RobocopyWorkbench:
             if self.nuke_tree.exists(iid):
                 self.nuke_tree.item(
                     iid,
-                    values=("[x]" if state else "[ ]", rec["ampel"], rec["name"], rec["type"], rec["path"]),
+                    values=("☑" if state else "☐", rec["ampel"], rec["name"], rec["type"], rec["path"]),
+                )
+
+    def _on_nuke_single_click(self, event):
+        if self.nuke_tree.identify("region", event.x, event.y) != "cell":
+            return
+        if self.nuke_tree.identify_column(event.x) == "#1":
+            iid = self.nuke_tree.identify_row(event.y)
+            if iid and iid in self.nuke_items:
+                rec = self.nuke_items[iid]
+                rec["checked"] = not rec["checked"]
+                self.nuke_tree.item(
+                    iid,
+                    values=("☑" if rec["checked"] else "☐", rec["ampel"], rec["name"], rec["type"], rec["path"]),
                 )
 
     def _on_nuke_double_click(self, event):
@@ -3336,7 +3379,7 @@ class RobocopyWorkbench:
             rec["checked"] = not rec["checked"]
             self.nuke_tree.item(
                 iid,
-                values=("[x]" if rec["checked"] else "[ ]", rec["ampel"], rec["name"], rec["type"], rec["path"]),
+                values=("☑" if rec["checked"] else "☐", rec["ampel"], rec["name"], rec["type"], rec["path"]),
             )
 
     def cancel_nuke_delete(self):
