@@ -2078,6 +2078,13 @@ class RobocopyWorkbench:
 
         if self.opt_create_var.get():
             cmd.append("/CREATE")
+            # /CREATE legt bei Robocopy nur Ordner + 0-Byte-Dateien an; wenn die Ziel-Datei
+            # bereits mit echter Größe existiert, überschreibt Robocopy ohne /IS /IT nicht –
+            # bei reinem Baumstruktur-Wunsch (/CREATE) verhindern wir zusätzlich das Kopieren
+            # nicht-leerer Dateien über /XF *.* außer /CREATE soll explizit 0-Byte-Platzhalter anlegen.
+            # Wichtig: Robocopy kopiert mit /CREATE immer 0-Byte-Dateien; wenn wirklich NUR Ordner
+            # gewünscht sind, schließen wir Dateien per /XF * aus.
+            cmd.extend(["/XF", "*"])
 
         if self.opt_newer_var.get():
             cmd.extend(["/XO", "/FFT"])
