@@ -3561,12 +3561,37 @@ class RobocopyWorkbench:
             else:
                 for f in files:
                     fp = os.path.join(r_dir, f)
+                    ext_l = os.path.splitext(f)[1].lower()
                     try:
                         if os.path.getsize(fp) > 25 * 1024 * 1024:
                             continue
-                        with open(fp, "r", encoding="utf-8", errors="ignore") as fh:
-                            txt = fh.read()
-                        if q_low in txt.lower():
+                        matched = False
+                        if ext_l in (".docx", ".xlsx", ".xlsm"):
+                            import xml.etree.ElementTree as ET
+                            with pyzipfile.ZipFile(fp, "r") as zf:
+                                xml_targets = (
+                                    [n for n in zf.namelist() if n.startswith("word/") and n.endswith(".xml")]
+                                    if ext_l == ".docx"
+                                    else [n for n in zf.namelist() if n.startswith("xl/") and n.endswith(".xml")]
+                                )
+                                for xname in xml_targets:
+                                    try:
+                                        raw_xml = zf.read(xname).decode("utf-8", errors="ignore")
+                                        root_el = ET.fromstring(raw_xml)
+                                        joined_txt = " ".join(
+                                            t.strip() for t in root_el.itertext() if t and t.strip()
+                                        )
+                                        if q_low in joined_txt.lower():
+                                            matched = True
+                                            break
+                                    except Exception:
+                                        continue
+                        else:
+                            with open(fp, "r", encoding="utf-8", errors="ignore") as fh:
+                                txt = fh.read()
+                            if q_low in txt.lower():
+                                matched = True
+                        if matched:
                             matches.append(fp)
                     except Exception:
                         continue
