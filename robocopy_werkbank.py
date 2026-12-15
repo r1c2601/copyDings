@@ -2278,17 +2278,24 @@ class RobocopyWorkbench:
         if not self.opt_force_alt_var.get():
             return target, "Standard-Ziel ohne *_alt-Umbennung"
 
-        is_src_file = os.path.isfile(source)
-        src_base = os.path.basename(os.path.normpath(source))
+        norm_src = os.path.normpath(source)
+        src_base = os.path.basename(norm_src)
 
-        # Bei Ordnerquelle liegt das Zielobjekt meist unter <target>\<src_base>, bei Datei unter <target>\<src_base>
-        if os.path.isdir(source):
-            candidate_obj = os.path.join(target, src_base) if not self.opt_mir_var.get() else target
-        else:
+        if os.path.isfile(norm_src):
             candidate_obj = os.path.join(target, src_base)
+        else:
+            # Bei Ordnerquelle: wenn bereits <target>\<src_base> existiert, diesen Zielordner prüfen;
+            # sonst (z. B. wenn <target> selbst der bereits gespiegelte Zielordner ist) <target> prüfen.
+            sub_candidate = os.path.join(target, src_base)
+            if os.path.exists(sub_candidate):
+                candidate_obj = sub_candidate
+            elif self.opt_mir_var.get() and os.path.basename(os.path.normpath(target)).lower() == src_base.lower():
+                candidate_obj = target
+            else:
+                candidate_obj = sub_candidate
 
         if not os.path.exists(candidate_obj):
-            return target, "Kein bestehendes Zielobjekt gefunden"
+            return target, f"Kein bestehendes Zielobjekt gefunden ({candidate_obj})"
 
         mode = "rename_alt"
         if self.opt_confirm_alt_var.get():
@@ -2307,8 +2314,9 @@ class RobocopyWorkbench:
             self.append_log(f"[*_alt] {msg}\n")
             return target, msg
         except Exception as exc:
-            messagebox.showerror("Umbenennen fehlgeschlagen", f"Konnte '{candidate_obj}' nicht in *_alt umbenennen:\n{exc}")
-            return None
+            msg = f"Konnte '{candidate_obj}' nicht in *_alt umbenennen ({exc}) – kopiere regulär weiter"
+            self.append_log(f"[*_alt WARNUNG] {msg}\n")
+            return target, msg
 
     def build_robocopy_cmd(self, source: str, target: str) -> list[str]:
         norm_source = os.path.normpath(source)
