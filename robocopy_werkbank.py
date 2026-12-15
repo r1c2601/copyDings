@@ -2272,51 +2272,64 @@ class RobocopyWorkbench:
 
     def _prepare_target_conflict(self, source: str, target: str) -> tuple[str, str] | None:
         """
-        Prüft bei aktivem rotem '*_alt'-Haken, ob Ziel schon vorhanden ist.
-        Gibt (effektives_ziel, notiz) zurück oder None bei Abbruch.
+        Sichert bei aktivem rotem '*_alt'-Haken vorhandene Dateien/Ordner im Zielverzeichnis
+        in einen Unterordner '<Ziel>\_alt\<TTMMJJJJ_HHMM>' (bzw. bei Einzeldatei passend).
         """
         if not self.opt_force_alt_var.get():
             return target, "Standard-Ziel ohne *_alt-Umbennung"
 
         norm_src = os.path.normpath(source)
+        norm_tgt = os.path.normpath(target)
         src_base = os.path.basename(norm_src)
 
-        if os.path.isfile(norm_src):
-            candidate_obj = os.path.join(target, src_base)
-        else:
-            # Bei Ordnerquelle: wenn bereits <target>\<src_base> existiert, diesen Zielordner prüfen;
-            # sonst (z. B. wenn <target> selbst der bereits gespiegelte Zielordner ist) <target> prüfen.
-            sub_candidate = os.path.join(target, src_base)
-            if os.path.exists(sub_candidate):
-                candidate_obj = sub_candidate
-            elif self.opt_mir_var.get() and os.path.basename(os.path.normpath(target)).lower() == src_base.lower():
-                candidate_obj = target
-            else:
-                candidate_obj = sub_candidate
+        if not os.path.isdir(norm_tgt):
+            return norm_tgt, f"Zielverzeichnis noch nicht vorhanden ({norm_tgt})"
 
-        if not os.path.exists(candidate_obj):
-            return target, f"Kein bestehendes Zielobjekt gefunden ({candidate_obj})"
+        if os.path.isfile(norm_src):
+            single_cand = os.path.join(norm_tgt, src_base)
+            candidates = [single_cand] if os.path.exists(single_cand) else []
+        else:
+            candidates = [
+                os.path.join(norm_tgt, n)
+                for n in os.listdir(norm_tgt)
+                if n != "_alt" and not n.startswith("_alt_")
+            ]
+
+        if not candidates:
+            return norm_tgt, f"Keine bestehenden Ziel-Elemente zum Sichern in _alt gefunden ({norm_tgt})"
 
         mode = "rename_alt"
         if self.opt_confirm_alt_var.get():
-            dlg = ConflictDecisionDialog(self.root, os.path.basename(candidate_obj), show_apply_all=False)
+            dlg = ConflictDecisionDialog(self.root, os.path.basename(candidates[0]), show_apply_all=False)
             if dlg.choice == "cancel" or dlg.choice is None:
                 return None
             mode = dlg.choice
 
         if mode == "overwrite":
-            return target, f"Auf Wunsch direkt überschrieben ({candidate_obj})"
+            return norm_tgt, f"Auf Wunsch direkt überschrieben ({norm_tgt})"
 
-        alt_path = make_unique_alt_path(candidate_obj)
-        try:
-            os.rename(candidate_obj, alt_path)
-            msg = f"Bestehendes Ziel umbenannt: '{candidate_obj}' -> '{alt_path}'"
-            self.append_log(f"[*_alt] {msg}\n")
-            return target, msg
-        except Exception as exc:
-            msg = f"Konnte '{candidate_obj}' nicht in *_alt umbenennen ({exc}) – kopiere regulär weiter"
-            self.append_log(f"[*_alt WARNUNG] {msg}\n")
-            return target, msg
+        ts_folder = datetime.now().strftime("%d%m%Y_%H%M%S")
+        alt_run_dir = os.path.join(norm_tgt, "_alt", ts_folder)
+        os.makedirs(alt_run_dir, exist_ok=True)
+
+        moved_cnt = 0
+        warn_cnt = 0
+        for cand in candidates:
+            if not os.path.exists(cand):
+                continue
+            dest_in_alt = os.path.join(alt_run_dir, os.path.basename(cand))
+            if os.path.exists(dest_in_alt):
+                dest_in_alt = make_unique_alt_path(dest_in_alt)
+            try:
+                shutil.move(cand, dest_in_alt)
+                moved_cnt += 1
+                self.append_log(f"[*_alt] '{cand}' -> '{dest_in_alt}'\n")
+            except Exception as exc:
+                warn_cnt += 1
+                self.append_log(f"[*_alt WARNUNG] Konnte '{cand}' nicht nach '{alt_run_dir}' verschieben ({exc})\n")
+
+        msg = f"_alt/{ts_folder}: {moved_cnt} Element(e) gesichert, {warn_cnt} Hinweis(e)"
+        return norm_tgt, msg
 
     def build_robocopy_cmd(self, source: str, target: str) -> list[str]:
         norm_source = os.path.normpath(source)
