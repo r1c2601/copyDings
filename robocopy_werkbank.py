@@ -1187,6 +1187,14 @@ class RobocopyWorkbench:
         self.opt_fast_mt_var = tk.BooleanVar(value=bool(opts.get("fast_mt", False)))
         self.opt_force_alt_var = tk.BooleanVar(value=bool(opts.get("force_alt", False)))
         self.opt_confirm_alt_var = tk.BooleanVar(value=bool(opts.get("confirm_alt", False)))
+        self.tree_depth_var = tk.StringVar(value=str(int(opts.get("tree_depth", 0) or 0)))
+
+        def _validate_int_depth(proposed: str) -> bool:
+            if proposed == "":
+                return True
+            return proposed.isdigit()
+
+        self._vcmd_int_depth = self.root.register(_validate_int_depth)
 
         self.active_process: subprocess.Popen | None = None
         self.cancel_requested = False
@@ -1280,6 +1288,7 @@ class RobocopyWorkbench:
                 "fast_mt": bool(self.opt_fast_mt_var.get()),
                 "force_alt": bool(self.opt_force_alt_var.get()),
                 "confirm_alt": bool(self.opt_confirm_alt_var.get()),
+                "tree_depth": int(self.tree_depth_var.get().strip() or "0") if self.tree_depth_var.get().strip().isdigit() else 0,
             },
         }
 
@@ -1655,7 +1664,7 @@ class RobocopyWorkbench:
             fg=self.fg_muted,
             font=("Segoe UI", 8, "bold"),
             anchor="w",
-        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 4))
+        ).grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, 4))
 
         self._add_option_with_info(
             card_opts,
@@ -1667,16 +1676,66 @@ class RobocopyWorkbench:
             row=1,
             col=0,
         )
-        self._add_option_with_info(
-            card_opts,
-            "Nur Baumstruktur (/CREATE)",
-            self.opt_create_var,
-            "Legt Ordner und 0-Byte-Dateien als Platzhalter an, ohne Nutzdaten zu kopieren.\n"
-            "Sinnvolle Kombi: Mit '/E' für vollständige Verzeichnisstrukturen.",
+
+        create_cell = tk.Frame(card_opts, bg=self.bg_card)
+        create_cell.grid(row=1, column=1, sticky="w", padx=(0, 28), pady=3)
+
+        tk.Checkbutton(
+            create_cell,
+            text="Nur Baumstruktur (/CREATE)",
+            variable=self.opt_create_var,
             command=self._sync_option_rules,
-            row=1,
-            col=1,
+            bg=self.bg_card,
+            fg=self.fg_text,
+            activebackground=self.bg_card,
+            activeforeground=self.fg_text,
+            selectcolor=self.bg_input,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).pack(side="left")
+
+        tk.Label(
+            create_cell,
+            text="Tiefe:",
+            bg=self.bg_card,
+            fg=self.fg_text,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", padx=(8, 3))
+
+        tk.Entry(
+            create_cell,
+            textvariable=self.tree_depth_var,
+            width=4,
+            justify="center",
+            validate="key",
+            validatecommand=(self._vcmd_int_depth, "%P"),
+            bg=self.bg_input,
+            fg=self.fg_text,
+            relief="solid",
+            bd=1,
+            font=("Segoe UI", 9),
+        ).pack(side="left")
+
+        info_create = tk.Label(
+            create_cell,
+            text="i",
+            bg="#cbd5e1",
+            fg="#0f172a",
+            font=("Segoe UI", 8, "bold"),
+            width=2,
+            cursor="question_arrow",
         )
+        info_create.pack(side="left", padx=(4, 0))
+        HoverInfoTooltip(
+            info_create,
+            "Legt ausschließlich Ordnerbäume an (ohne Dateien zu kopieren).\n"
+            "Ordnertiefe (nur Ganzzahlen): 0 = alle Ebenen (Standard), "
+            "1 = nur oberste Ebene, 2 = bis 2. Ebene und so weiter.",
+        )
+
+        # Spacer-Spalte 2 schiebt Probelauf und Nur Neueres deutlich weiter nach rechts
+        card_opts.columnconfigure(2, minsize=56)
+
         self._add_option_with_info(
             card_opts,
             "Probelauf (/L)",
@@ -1685,7 +1744,7 @@ class RobocopyWorkbench:
             "Sinnvolle Kombi: Vor Spiegeln (/MIR) oder erzwungenem Kopieren zum Gegenprüfen.",
             command=self._sync_option_rules,
             row=1,
-            col=2,
+            col=3,
         )
         self._add_option_with_info(
             card_opts,
@@ -1695,7 +1754,7 @@ class RobocopyWorkbench:
             "Sinnvolle Kombi: Mit '/E' für inkrementelle Updates ohne Spiegel-Löschung.",
             command=self._sync_option_rules,
             row=1,
-            col=3,
+            col=4,
         )
 
         self._add_option_with_info(
@@ -1729,12 +1788,12 @@ class RobocopyWorkbench:
             fg=self.accent_danger,
             command=self._sync_option_rules,
             row=2,
-            col=2,
+            col=3,
         )
 
         # Roter Haken 2 + Grüner Entschärfungs-Haken daneben
         force_cell = tk.Frame(card_opts, bg=self.bg_card)
-        force_cell.grid(row=2, column=3, sticky="w", padx=(0, 6), pady=3)
+        force_cell.grid(row=2, column=4, sticky="w", padx=(0, 6), pady=3)
 
         tk.Checkbutton(
             force_cell,
@@ -2069,21 +2128,23 @@ class RobocopyWorkbench:
         norm_source = os.path.normpath(source)
         norm_target = os.path.normpath(target)
 
+        depth_val = 0
+        try:
+            depth_val = max(0, int(str(self.tree_depth_var.get()).strip() or "0"))
+        except Exception:
+            depth_val = 0
+
         if os.path.isfile(norm_source):
             cmd = ["robocopy", os.path.dirname(norm_source), norm_target, os.path.basename(norm_source)]
         else:
             cmd = ["robocopy", norm_source, norm_target]
-            if self.opt_e_var.get() or self.opt_create_var.get():
+            if depth_val > 0:
+                cmd.append(f"/LEV:{depth_val}")
+            elif self.opt_e_var.get() or self.opt_create_var.get():
                 cmd.append("/E")
 
         if self.opt_create_var.get():
             cmd.append("/CREATE")
-            # /CREATE legt bei Robocopy nur Ordner + 0-Byte-Dateien an; wenn die Ziel-Datei
-            # bereits mit echter Größe existiert, überschreibt Robocopy ohne /IS /IT nicht –
-            # bei reinem Baumstruktur-Wunsch (/CREATE) verhindern wir zusätzlich das Kopieren
-            # nicht-leerer Dateien über /XF *.* außer /CREATE soll explizit 0-Byte-Platzhalter anlegen.
-            # Wichtig: Robocopy kopiert mit /CREATE immer 0-Byte-Dateien; wenn wirklich NUR Ordner
-            # gewünscht sind, schließen wir Dateien per /XF * aus.
             cmd.extend(["/XF", "*"])
 
         if self.opt_newer_var.get():
@@ -2273,13 +2334,14 @@ class RobocopyWorkbench:
         findings = analyze_robocopy_failure(exit_code, log_text)
 
         try:
+            from reportlab.lib.pagesizes import landscape
             doc = SimpleDocTemplate(
                 out_path,
-                pagesize=A4,
-                leftMargin=16 * mm,
-                rightMargin=16 * mm,
-                topMargin=16 * mm,
-                bottomMargin=16 * mm,
+                pagesize=landscape(A4),
+                leftMargin=14 * mm,
+                rightMargin=14 * mm,
+                topMargin=14 * mm,
+                bottomMargin=14 * mm,
             )
             styles = getSampleStyleSheet()
             title_style = ParagraphStyle(
@@ -2322,7 +2384,7 @@ class RobocopyWorkbench:
                 ["Exit-Code", str(self.last_run_meta.get("exit_code", "-"))],
                 ["Hinweis", str(self.last_run_meta.get("prep_note") or "-")],
             ]
-            meta_tbl = Table(meta_rows, colWidths=[32 * mm, 146 * mm])
+            meta_tbl = Table(meta_rows, colWidths=[34 * mm, 235 * mm])
             meta_tbl.setStyle(
                 TableStyle(
                     [
