@@ -2503,8 +2503,11 @@ class RobocopyWorkbench:
             anchor="w",
         ).pack(fill="x", pady=(0, 4))
 
+        grid_wrap = tk.Frame(list_card, bg=self.bg_card)
+        grid_wrap.pack(fill="both", expand=True)
+
         cols = ("active", "ampel", "name", "ext", "type", "modified", "created", "size")
-        self.tree = ttk.Treeview(list_card, columns=cols, show="headings", selectmode="extended")
+        self.tree = ttk.Treeview(grid_wrap, columns=cols, show="headings", selectmode="extended")
 
         headers = {
             "active": "Aktiv",
@@ -2522,15 +2525,15 @@ class RobocopyWorkbench:
             anchor = "center" if c in ("active", "ampel", "ext", "type", "size") else "w"
             self.tree.column(c, width=w, minwidth=45, anchor=anchor)
 
-        y_scroll = ttk.Scrollbar(list_card, orient="vertical", command=self.tree.yview)
-        x_scroll = ttk.Scrollbar(list_card, orient="horizontal", command=self.tree.xview)
+        y_scroll = ttk.Scrollbar(grid_wrap, orient="vertical", command=self.tree.yview)
+        x_scroll = ttk.Scrollbar(grid_wrap, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
 
         self.tree.grid(row=0, column=0, sticky="nsew")
         y_scroll.grid(row=0, column=1, sticky="ns")
         x_scroll.grid(row=1, column=0, sticky="ew")
-        list_card.rowconfigure(0, weight=1)
-        list_card.columnconfigure(0, weight=1)
+        grid_wrap.rowconfigure(0, weight=1)
+        grid_wrap.columnconfigure(0, weight=1)
 
         self.tree.bind("<Double-1>", self._on_tree_double_click)
         self.tree.bind("<ButtonRelease-1>", self._on_tree_release)
