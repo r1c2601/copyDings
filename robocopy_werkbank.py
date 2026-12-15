@@ -1727,6 +1727,21 @@ class RobocopyWorkbench:
             font=("Segoe UI", 8),
         )
 
+        self.select_all_header_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            admin_panel,
+            text="Alle ☑",
+            variable=self.select_all_header_var,
+            command=self.toggle_all_header_checkboxes,
+            bg=self.bg_card,
+            fg=self.fg_text,
+            activebackground=self.bg_card,
+            activeforeground=self.fg_text,
+            selectcolor=self.bg_input,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        ).pack(side="right", padx=(0, 10))
+
         self._tab_host = tk.Frame(shell, bg=self.bg_app)
         self._tab_host.pack(fill="both", expand=True)
 
@@ -3353,9 +3368,9 @@ class RobocopyWorkbench:
             self._sync_tree_row(iid)
 
     def batch_rename_dialog(self):
-        sel = self.tree.selection()
+        sel = self._get_checked_or_selected_iids()
         if not sel:
-            messagebox.showinfo("Nichts markiert", "Bitte zuerst Elemente für die Massenumbenennung markieren.")
+            messagebox.showinfo("Nichts markiert", "Bitte zuerst Elemente für die Massenumbenennung anhaken oder markieren.")
             return
 
         win = tk.Toplevel(self.root)
@@ -4547,6 +4562,23 @@ class RobocopyWorkbench:
             return bool(ctypes.windll.shell32.IsUserAnAdmin())
         except Exception:
             return False
+
+    def toggle_all_header_checkboxes(self):
+        state = bool(self.select_all_header_var.get())
+        # 1. DateiDings: alle Einträge anhaken / abhaken
+        if hasattr(self, "entries_by_iid"):
+            for iid, rec in self.entries_by_iid.items():
+                rec["active_flag"] = state
+                self._sync_tree_row(iid)
+        # 2. Hardcore-LöschDings: alle Einträge anhaken / abhaken
+        if hasattr(self, "nuke_select_all_var"):
+            self.nuke_select_all_var.set(state)
+            if hasattr(self, "toggle_select_all_nuke"):
+                self.toggle_select_all_nuke()
+        # 3. KopierDings: Unterordner (/E) synchronisieren
+        if hasattr(self, "opt_e_var"):
+            self.opt_e_var.set(state)
+            self._sync_option_rules()
 
     def _on_close_app(self):
         # Beim Beenden Zugangsdaten sicher aus dem Speicher entfernen (und niemals in Registry schreiben)
