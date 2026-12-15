@@ -2613,6 +2613,7 @@ class RobocopyWorkbench:
 
         search_row = tk.Frame(top_card, bg=self.bg_card)
         search_row.pack(fill="x")
+        self._explorer_search_row = search_row
 
         tk.Label(
             search_row,
@@ -3535,7 +3536,97 @@ class RobocopyWorkbench:
             self._sync_tree_row(iid)
         messagebox.showinfo("Zulassen", f"Blockade-Attribut bei {count} Datei(en) geprüft/entfernt.")
 
+    def _show_transient_search_banner(self, text: str, duration_ms: int = 3000):
+        banner = getattr(self, "_search_hint_banner", None)
+        if banner is not None and banner.winfo_exists():
+            banner.destroy()
+        banner = tk.Toplevel(self.root)
+        banner.overrideredirect(True)
+        banner.attributes("-topmost", True)
+        banner.configure(bg="#1e293b", padx=2, pady=2)
+        inner = tk.Frame(banner, bg="#fef3c7", padx=14, pady=9)
+        inner.pack(fill="both", expand=True)
+        tk.Label(
+            inner,
+            text=text,
+            bg="#fef3c7",
+            fg="#0f172a",
+            font=("Segoe UI", 9, "bold"),
+            justify="left",
+        ).pack()
+        banner.update_idletasks()
+        px = self.root.winfo_rootx() + max(20, (self.root.winfo_width() - banner.winfo_reqwidth()) // 2)
+        py = self.root.winfo_rooty() + 65
+        banner.geometry(f"+{px}+{py}")
+        self._search_hint_banner = banner
+        self.root.after(duration_ms, lambda w=banner: w.destroy() if w.winfo_exists() else None)
+
+    def _ensure_search_status_widgets(self):
+        if hasattr(self, "_search_status_bar") and self._search_status_bar.winfo_exists():
+            return
+        parent = getattr(self, "_explorer_search_row", None)
+        if parent is None:
+            return
+        bar = tk.Frame(parent, bg=self.bg_card)
+        bar.pack(side="left", padx=(8, 0))
+        self._search_progress = ttk.Progressbar(bar, mode="indeterminate", length=110)
+        self._search_lbl = tk.Label(
+            bar,
+            text="",
+            bg=self.bg_card,
+            fg=self.fg_muted,
+            font=("Segoe UI", 8, "bold"),
+        )
+        self._search_cancel_btn = tk.Button(
+            bar,
+            text="Stopp",
+            command=self.cancel_search,
+            bg="#dc2626",
+            fg="#ffffff",
+            activebackground="#991b1b",
+            activeforeground="#ffffff",
+            relief="flat",
+            bd=0,
+            padx=7,
+            pady=2,
+            cursor="hand2",
+            font=("Segoe UI", 8, "bold"),
+        )
+        self._search_status_bar = bar
+
+    def cancel_search(self):
+        self._search_cancel_requested = True
+        if hasattr(self, "_search_lbl") and self._search_lbl.winfo_exists():
+            self._search_lbl.configure(text="Breche Suche ab...")
+
+    def _update_search_live_status(self, checked_count: int, matches_count: int):
+        if hasattr(self, "_search_lbl") and self._search_lbl.winfo_exists():
+            self._search_lbl.configure(text=f"{checked_count} geprüft | {matches_count} Treffer")
+
+    def _finish_search_worker(self, query: str, matches: list[str], cancelled: bool):
+        self._search_running = False
+        if hasattr(self, "_search_progress") and self._search_progress.winfo_exists():
+            try:
+                self._search_progress.stop()
+            except Exception:
+                pass
+            self._search_progress.pack_forget()
+        if hasattr(self, "_search_cancel_btn") and self._search_cancel_btn.winfo_exists():
+            self._search_cancel_btn.pack_forget()
+        if hasattr(self, "_search_lbl") and self._search_lbl.winfo_exists():
+            self._search_lbl.configure(text="")
+            self._search_lbl.pack_forget()
+
+        self.refresh_explorer_list(custom_paths=matches)
+        if cancelled:
+            self.append_log(f"[Suche] Abgebrochen ({len(matches)} Treffer bis Abbruch).\n")
+        elif not matches:
+            messagebox.showinfo("Treffer", f"Keine Treffer für '{query}'.")
+
     def run_search(self):
+        if getattr(self, "_search_running", False):
+            return
+
         query = self.search_query_var.get().strip()
         if not query:
             self.refresh_explorer_list()
@@ -3548,57 +3639,101 @@ class RobocopyWorkbench:
 
         mode = self.search_mode_var.get()
         q_low = query.lower()
-        matches: list[str] = []
 
-        for r_dir, dirs, files in os.walk(root_dir):
-            if mode == "name":
+        if mode == "name":
+            matches: list[str] = []
+            for r_dir, dirs, files in os.walk(root_dir):
                 for d in dirs:
                     if q_low in d.lower():
                         matches.append(os.path.join(r_dir, d))
                 for f in files:
                     if q_low in f.lower():
                         matches.append(os.path.join(r_dir, f))
-            else:
-                for f in files:
-                    fp = os.path.join(r_dir, f)
-                    ext_l = os.path.splitext(f)[1].lower()
-                    try:
-                        if os.path.getsize(fp) > 25 * 1024 * 1024:
-                            continue
-                        matched = False
-                        if ext_l in (".docx", ".xlsx", ".xlsm"):
-                            import xml.etree.ElementTree as ET
-                            with pyzipfile.ZipFile(fp, "r") as zf:
-                                xml_targets = (
-                                    [n for n in zf.namelist() if n.startswith("word/") and n.endswith(".xml")]
-                                    if ext_l == ".docx"
-                                    else [n for n in zf.namelist() if n.startswith("xl/") and n.endswith(".xml")]
-                                )
-                                for xname in xml_targets:
-                                    try:
-                                        raw_xml = zf.read(xname).decode("utf-8", errors="ignore")
-                                        root_el = ET.fromstring(raw_xml)
-                                        joined_txt = " ".join(
-                                            t.strip() for t in root_el.itertext() if t and t.strip()
-                                        )
-                                        if q_low in joined_txt.lower():
-                                            matched = True
-                                            break
-                                    except Exception:
-                                        continue
-                        else:
-                            with open(fp, "r", encoding="utf-8", errors="ignore") as fh:
-                                txt = fh.read()
-                            if q_low in txt.lower():
-                                matched = True
-                        if matched:
-                            matches.append(fp)
-                    except Exception:
-                        continue
+            self.refresh_explorer_list(custom_paths=matches)
+            if not matches:
+                messagebox.showinfo("Treffer", f"Keine Treffer für '{query}'.")
+            return
 
-        self.refresh_explorer_list(custom_paths=matches)
-        if not matches:
-            messagebox.showinfo("Treffer", f"Keine Treffer für '{query}'.")
+        # Inhaltssuche im Hintergrund-Thread mit Live-Zähler, laufendem Balken, Abbruch und 3s-Hinweis
+        self._ensure_search_status_widgets()
+        self._search_running = True
+        self._search_cancel_requested = False
+
+        self._show_transient_search_banner(
+            "Dateiinhaltssuche läuft im Hintergrund: UI bleibt bedienbar, bei großen Ordnern/Laufwerken dauert es etwas.",
+            duration_ms=3000,
+        )
+
+        if hasattr(self, "_search_progress"):
+            self._search_progress.pack(side="left", padx=(0, 6))
+            self._search_progress.start(14)
+        if hasattr(self, "_search_lbl"):
+            self._search_lbl.configure(text="0 geprüft | 0 Treffer")
+            self._search_lbl.pack(side="left", padx=(0, 6))
+        if hasattr(self, "_search_cancel_btn"):
+            self._search_cancel_btn.pack(side="left")
+
+        import xml.etree.ElementTree as ET
+
+        def _worker():
+            found: list[str] = []
+            checked = 0
+            cancelled = False
+            try:
+                for r_dir, _dirs, files in os.walk(root_dir):
+                    if self._search_cancel_requested:
+                        cancelled = True
+                        break
+                    for f in files:
+                        if self._search_cancel_requested:
+                            cancelled = True
+                            break
+                        fp = os.path.join(r_dir, f)
+                        ext_l = os.path.splitext(f)[1].lower()
+                        checked += 1
+                        try:
+                            if os.path.getsize(fp) > 25 * 1024 * 1024:
+                                if checked % 25 == 0:
+                                    c_snap, m_snap = checked, len(found)
+                                    self.root.after(0, self._update_search_live_status, c_snap, m_snap)
+                                continue
+                            matched = False
+                            if ext_l in (".docx", ".xlsx", ".xlsm"):
+                                with pyzipfile.ZipFile(fp, "r") as zf:
+                                    xml_targets = (
+                                        [n for n in zf.namelist() if n.startswith("word/") and n.endswith(".xml")]
+                                        if ext_l == ".docx"
+                                        else [n for n in zf.namelist() if n.startswith("xl/") and n.endswith(".xml")]
+                                    )
+                                    for xname in xml_targets:
+                                        try:
+                                            raw_xml = zf.read(xname).decode("utf-8", errors="ignore")
+                                            root_el = ET.fromstring(raw_xml)
+                                            joined_txt = " ".join(
+                                                t.strip() for t in root_el.itertext() if t and t.strip()
+                                            )
+                                            if q_low in joined_txt.lower():
+                                                matched = True
+                                                break
+                                        except Exception:
+                                            continue
+                            else:
+                                with open(fp, "r", encoding="utf-8", errors="ignore") as fh:
+                                    txt = fh.read()
+                                if q_low in txt.lower():
+                                    matched = True
+                            if matched:
+                                found.append(fp)
+                        except Exception:
+                            pass
+
+                        if checked % 20 == 0:
+                            c_snap, m_snap = checked, len(found)
+                            self.root.after(0, self._update_search_live_status, c_snap, m_snap)
+            finally:
+                self.root.after(0, self._finish_search_worker, query, found, cancelled)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def reset_search(self):
         self.search_query_var.set("")
