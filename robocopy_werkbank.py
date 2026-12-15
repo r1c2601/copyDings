@@ -38,6 +38,9 @@ AMPEL_DOT_B64 = {
 }
 
 
+TRASH_BIN_FUN_B64 = "iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAYAAAByDd+UAAABmUlEQVR4nM2WoW8CMRSHf0fm4TCQECQzBPYHICZR2zRym50ZQQ3NFGFmFpBoQCEnUFODYIZaCMkwx3CEkNzE1lJ61+sr7JJ9huu7Xj/6eD2etd5sXfwyns4RBrlMil+fiDLxxl8irm2tN1uXKrt7ePKNPz/ek6WRMHcmksukMJ7Odyn1o1AskRaT5w0HHeVcpbBQLOH65pYk9HtWJY0ctOIRKHc4HHTIKfV7VsX/2SHD9Hdst5rHCRnVSplf1+oNZUwHSVitlPH1OeHjWDILAJ4YRRoolAsnlszuSeRYu9XkBXN6ds7nvL+98GujopFlqlgQpJTW6g2eRjYG4ImJBbNylojGbaycpblQlOhiAJBI5xGN2wCAaNxGIp3HYjYCEMI5FGUMJjUWiscgKBYEOaXATwplAfX8HSTs97pc0O91cXF5xT+paFM6HHS0rytg/wweJTRlMRt5jsLKWfIqNUqpiZRVJRszrNfJh6vraaj/i7qUansaeSEmFhf2iwURYd2UDtXC8pdRwdtEYNfChYWnERZvhIFYI9+Uc774UmvNTwAAAABJRU5ErkJggg=="
+
+
 REG_PATH = r"Software\CopyDings"
 REG_VALUE = "ConfigJson"
 
@@ -1312,6 +1315,11 @@ class RobocopyWorkbench:
             self.root.iconphoto(True, self._app_icon_img)
         except Exception:
             pass
+        self._trash_fun_img = None
+        try:
+            self._trash_fun_img = tk.PhotoImage(data=TRASH_BIN_FUN_B64)
+        except Exception:
+            self._trash_fun_img = None
         self._ampel_icons: dict[str, tk.PhotoImage] = {}
         for k, b64_val in AMPEL_DOT_B64.items():
             try:
@@ -4063,6 +4071,23 @@ class RobocopyWorkbench:
             ctrl,
             text="Hardcore-löschen",
             command=self.execute_nuke_delete,
+            bg="#fee2e2",
+            fg="#991b1b",
+            activebackground="#fecaca",
+            activeforeground="#7f1d1d",
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=5,
+            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
+        )
+        self.btn_hardcore_delete.pack(side="right")
+
+        btn_schatzi_bin = tk.Button(
+            ctrl,
+            text="Schatzi, bring den Müll raus!\n(leert Papierkorb ohne Rückfrage)",
+            command=self.empty_recycle_bin_no_prompt,
             bg="#ffffff",
             fg="#b91c1c",
             activebackground="#fee2e2",
@@ -4070,11 +4095,11 @@ class RobocopyWorkbench:
             relief="flat",
             bd=0,
             padx=12,
-            pady=5,
+            pady=3,
             cursor="hand2",
-            font=("Segoe UI", 9, "bold"),
+            font=("Segoe UI", 8, "bold"),
         )
-        self.btn_hardcore_delete.pack(side="right")
+        btn_schatzi_bin.pack(side="right", padx=(0, 6))
 
         btn_clean_temp = tk.Button(
             ctrl,
@@ -4091,30 +4116,43 @@ class RobocopyWorkbench:
             padx=4,
             pady=4,
             cursor="hand2",
-            font=("Segoe UI", 11, "bold"),
+            font=("Segoe UI", 12, "bold"),
         )
         btn_clean_temp.pack(side="right", padx=(0, 6))
         HoverInfoTooltip(btn_clean_temp, "Temp-Müll wegfegen (ohne Rückfrage): Leert Temp-Verzeichnisse.")
 
-        btn_empty_bin = tk.Button(
-            ctrl,
-            text="🗑️🔥",
-            command=self.empty_recycle_bin_no_prompt,
-            width=4,
-            height=1,
-            bg="#450a0a",
-            fg="#ffffff",
-            activebackground="#000000",
-            activeforeground="#ffffff",
-            relief="flat",
-            bd=0,
-            padx=4,
-            pady=4,
-            cursor="hand2",
-            font=("Segoe UI", 10, "bold"),
-        )
+        if self._trash_fun_img is not None:
+            btn_empty_bin = tk.Button(
+                ctrl,
+                image=self._trash_fun_img,
+                command=self.empty_recycle_bin_no_prompt,
+                bg="#f8fafc",
+                activebackground="#e2e8f0",
+                relief="flat",
+                bd=0,
+                padx=3,
+                pady=3,
+                cursor="hand2",
+            )
+        else:
+            btn_empty_bin = tk.Button(
+                ctrl,
+                text="🗑",
+                command=self.empty_recycle_bin_no_prompt,
+                width=3,
+                height=1,
+                bg="#f8fafc",
+                fg="#0f172a",
+                activebackground="#e2e8f0",
+                relief="flat",
+                bd=0,
+                padx=4,
+                pady=4,
+                cursor="hand2",
+                font=("Segoe UI", 12, "bold"),
+            )
         btn_empty_bin.pack(side="right", padx=(0, 6))
-        HoverInfoTooltip(btn_empty_bin, "Papierkorb gnadenlos leeren (ohne Rückfrage) – keine Gnade für Altlasten!")
+        HoverInfoTooltip(btn_empty_bin, "Schatzi, bring den Müll raus! (leert Papierkorb ohne Rückfrage)")
 
         self.delete_progress = ModernProgressRow(
             parent,
