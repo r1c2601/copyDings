@@ -2824,6 +2824,18 @@ class RobocopyWorkbench:
 
         tk.Checkbutton(
             row_b,
+            text="Blockierende Programme\nsuchen & beenden",
+            variable=self.kill_locks_explorer_var,
+            command=lambda: self.save_config(show_info=False),
+            bg=self.bg_card,
+            fg=self.fg_text,
+            selectcolor=self.bg_input,
+            justify="left",
+            font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 12))
+
+        tk.Checkbutton(
+            row_b,
             text="ZIP im selben Ordner\nentpacken",
             variable=self.auto_unzip_var,
             command=lambda: self.save_config(show_info=False),
@@ -3489,15 +3501,45 @@ class RobocopyWorkbench:
         if not self.backup_files_var.get():
             return
         sel = self._get_checked_or_selected_iids()
-        if not sel:
-            messagebox.showinfo(
-                "Backup-Option aktiv",
-                "Bitte zuerst eine Datei oder einen Ordner anhaken oder markieren – "
-                "dann öffnet sich direkt der Speicherort-Dialog für das Backup.",
+        if sel:
+            self._run_backup_with_save_dialog(sel)
+            return
+
+        # Falls nichts markiert/angehakt ist: aktuellen Explorer-Ordner als Backup vorschlagen
+        cur_dir = self.explorer_dir_var.get().strip() or get_app_dir()
+        if os.path.isdir(cur_dir):
+            base_dir_name = os.path.basename(os.path.normpath(cur_dir)) or "Backup"
+            ts_tag = datetime.now().strftime("%d%m%Y_%H%M")
+            suggested_name = f"{base_dir_name}_{ts_tag}.zip"
+            out_zip = filedialog.asksaveasfilename(
+                title="Ordner-Backup speichern unter",
+                defaultextension=".zip",
+                initialdir=os.path.dirname(os.path.normpath(cur_dir)) or cur_dir,
+                initialfile=suggested_name,
+                filetypes=[("ZIP-Archiv", "*.zip"), ("Alle Dateien", "*.*")],
                 parent=self.root,
             )
-            return
-        self._run_backup_with_save_dialog(sel)
+            if not out_zip:
+                return
+            if not out_zip.lower().endswith(".zip"):
+                out_zip += ".zip"
+            try:
+                with self._admin_ctx(), zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    root_parent = os.path.dirname(os.path.normpath(cur_dir))
+                    for r_dir, _dirs, files in os.walk(cur_dir):
+                        for fn in files:
+                            full_f = os.path.join(r_dir, fn)
+                            if os.path.normcase(os.path.abspath(full_f)) == os.path.normcase(os.path.abspath(out_zip)):
+                                continue
+                            arc_n = os.path.relpath(full_f, root_parent)
+                            zf.write(full_f, arcname=arc_n)
+                if self.unblock_var.get():
+                    unblock_file_zone_identifier(out_zip)
+                self.append_log(f"[Backup] Ordner-Backup gespeichert unter: {out_zip}\n")
+                messagebox.showinfo("Backup erstellt", f"Backup gespeichert unter:\n{out_zip}")
+                self.refresh_explorer_list()
+            except Exception as exc:
+                messagebox.showerror("Backup-Fehler", f"Konnte Backup nicht erstellen:\n{exc}")
 
     def _write_zip_from_iids(self, sel: tuple[str, ...], out_zip: str):
         try:
