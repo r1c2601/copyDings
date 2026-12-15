@@ -560,10 +560,66 @@ def find_locking_pids_windows(file_path: str) -> list[int]:
         return []
 
 
-def kill_locking_processes(path: str, log_cb=None) -> None:
-    """Sucht sperrende Prozesse (Restart Manager + EXE-Namensabgleich) und beendet sie."""
+def _is_file_currently_locked(file_path: str) -> bool:
+    if os.name != "nt" or not os.path.isfile(file_path):
+        return False
+    try:
+        with open(file_path, "r+b"):
+            return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return getattr(exc, "winerror", 0) in (32, 33, 5)
+    except Exception:
+        return False
+
+
+def _find_pids_by_window_title_or_cmd(file_path: str) -> set[int]:
+    """Sucht unter Windows Prozesse, deren Fenstertitel oder Befehlszeile den Dateinamen enthält."""
     if os.name != "nt":
-        return
+        return set()
+    base_name = os.path.basename(file_path)
+    stem_name = os.path.splitext(base_name)[0]
+    my_pid = os.getpid()
+    found: set[int] = set()
+    ps_script = (
+        "$b = $env:CD_LOCK_BASE; $s = $env:CD_LOCK_STEM; "
+        "Get-CimInstance Win32_Process | Where-Object { "
+        "($_.CommandLine -and ($_.CommandLine -like ('*' + $b + '*'))) "
+        "} | Select-Object -ExpandProperty ProcessId; "
+        "Get-Process | Where-Object { "
+        "$_.MainWindowTitle -and ($_.MainWindowTitle -like ('*' + $b + '*') -or ($s.Length -ge 3 -and $_.MainWindowTitle -like ('*' + $s + '*'))) "
+        "} | Select-Object -ExpandProperty Id"
+    )
+    env = os.environ.copy()
+    env["CD_LOCK_BASE"] = base_name
+    env["CD_LOCK_STEM"] = stem_name
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            env=env,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        for line in (res.stdout or "").splitlines():
+            line = line.strip()
+            if line.isdigit():
+                pid_val = int(line)
+                if pid_val not in (0, 4, my_pid):
+                    found.add(pid_val)
+    except Exception:
+        pass
+    return found
+
+
+def kill_locking_processes(path: str, log_cb=None) -> int:
+    """Sucht sperrende Prozesse (Restart Manager + Fenstertitel/Kommandozeile + EXE) und beendet sie."""
+    if os.name != "nt":
+        return 0
+    import time
+    my_pid = os.getpid()
     pids: set[int] = set()
     targets: list[str] = [path]
     if os.path.isdir(path):
@@ -577,30 +633,72 @@ def kill_locking_processes(path: str, log_cb=None) -> None:
 
     for t in targets:
         for pid in find_locking_pids_windows(t):
+            if pid not in (0, 4, my_pid):
+                pids.add(pid)
+        for pid in _find_pids_by_window_title_or_cmd(t):
             pids.add(pid)
 
-    import time
-    for pid in pids:
+    killed = 0
+    for pid in sorted(pids):
         if log_cb:
-            log_cb(f"[Kill] Beende blockierenden Prozess PID {pid}...\n")
-        subprocess.run(
+            log_cb(f"[Sperre lösen] Beende blockierenden Prozess PID {pid}...\n")
+        r = subprocess.run(
             ["taskkill", "/F", "/T", "/PID", str(pid)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
-    if pids:
-        time.sleep(0.25)
+        if r.returncode == 0:
+            killed += 1
 
     # Fallback: falls eine EXE mit identischem Namen läuft
     base = os.path.basename(path)
     if base.lower().endswith(".exe"):
-        subprocess.run(
+        r = subprocess.run(
             ["taskkill", "/F", "/IM", base, "/T"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
+        if r.returncode == 0:
+            killed += 1
+
+    # Falls Datei weiterhin aktiv gesperrt ist (z. B. Viewer hält Handle ohne Fenstertitel),
+    # typische Office-/Viewer-Prozesse hart beenden, wenn der Nutzer explizit die Sperre löst.
+    if os.path.isfile(path) and _is_file_currently_locked(path):
+        ext_l = os.path.splitext(path)[1].lower()
+        app_map = {
+            ".xlsx": ["EXCEL.EXE"],
+            ".xlsm": ["EXCEL.EXE"],
+            ".xls": ["EXCEL.EXE"],
+            ".csv": ["EXCEL.EXE"],
+            ".docx": ["WINWORD.EXE"],
+            ".doc": ["WINWORD.EXE"],
+            ".pptx": ["POWERPNT.EXE"],
+            ".pdf": ["Acrobat.exe", "AcroRd32.exe", "msedge.exe", "SumatraPDF.exe", "PDFXEdit.exe"],
+            ".png": ["Microsoft.Photos.exe", "PhotosApp.exe", "i_view64.exe", "i_view32.exe", "XnView.exe", "mspaint.exe"],
+            ".jpg": ["Microsoft.Photos.exe", "PhotosApp.exe", "i_view64.exe", "i_view32.exe", "XnView.exe", "mspaint.exe"],
+            ".jpeg": ["Microsoft.Photos.exe", "PhotosApp.exe", "i_view64.exe", "i_view32.exe", "XnView.exe", "mspaint.exe"],
+            ".bmp": ["Microsoft.Photos.exe", "PhotosApp.exe", "i_view64.exe", "i_view32.exe", "XnView.exe", "mspaint.exe"],
+            ".gif": ["Microsoft.Photos.exe", "PhotosApp.exe", "i_view64.exe", "i_view32.exe", "XnView.exe", "mspaint.exe"],
+            ".tif": ["Microsoft.Photos.exe", "PhotosApp.exe", "i_view64.exe", "i_view32.exe", "XnView.exe", "mspaint.exe"],
+            ".tiff": ["Microsoft.Photos.exe", "PhotosApp.exe", "i_view64.exe", "i_view32.exe", "XnView.exe", "mspaint.exe"],
+        }
+        for img_name in app_map.get(ext_l, []):
+            r = subprocess.run(
+                ["taskkill", "/F", "/IM", img_name, "/T"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if r.returncode == 0:
+                killed += 1
+                if log_cb:
+                    log_cb(f"[Sperre lösen] Prozess {img_name} beendet.\n")
+
+    if killed:
+        time.sleep(0.3)
+    return killed
 
 
 def hardcore_delete_path(path: str, kill_locks: bool = True, log_cb=None) -> tuple[bool, str]:
@@ -1743,7 +1841,7 @@ class RobocopyWorkbench:
 
         tk.Checkbutton(
             create_cell,
-            text="Nur Baumstruktur (/CREATE)",
+            text="Nur Ordnerbaum",
             variable=self.opt_create_var,
             command=self._sync_option_rules,
             bg=self.bg_card,
@@ -2669,27 +2767,32 @@ class RobocopyWorkbench:
         ).pack(side="left", padx=(0, 4))
         self._make_btn(search_row, "Zurücksetzen", self.reset_search).pack(side="left")
 
-        # 2. Aktionsleiste für markierte Elemente + Haken
+        # 2. Aktionsleiste für markierte Elemente + Haken (kompakt & mehrzeilig, damit bei schmalem Fenster nichts abschneidet)
         act_card = self._card(parent)
         act_card.pack(fill="x", pady=(0, 6))
 
-        row_a = tk.Frame(act_card, bg=self.bg_card)
-        row_a.pack(fill="x", pady=(0, 4))
+        row_a1 = tk.Frame(act_card, bg=self.bg_card)
+        row_a1.pack(fill="x", pady=(0, 4))
 
-        self._make_btn(row_a, "Aktiv umschalten", self.toggle_selected_active).pack(side="left", padx=(0, 6))
+        self._make_btn(row_a1, "Aktiv umschalten", self.toggle_selected_active).pack(side="left", padx=(0, 5))
         self._make_btn(
-            row_a,
-            "Öffnen / Starten (nur Aktiv)",
+            row_a1,
+            "Öffnen (nur Aktiv)",
             self.open_selected_active,
             bg=self.accent_success,
             fg="#ffffff",
             active_bg=self.accent_success_hover,
-        ).pack(side="left", padx=(0, 6))
-        self._make_btn(row_a, "Massenumbenennung...", self.batch_rename_dialog).pack(side="left", padx=(0, 6))
-        self._make_btn(row_a, "Als ZIP packen...", self.zip_selected_items).pack(side="left", padx=(0, 6))
-        self._make_btn(row_a, "Auswahl entpacken...", self.choose_unzip_popup).pack(side="left", padx=(0, 6))
-        self._make_btn(row_a, "Zulassen anwenden", self.unblock_selected_items).pack(side="left", padx=(0, 6))
-        self._make_btn(row_a, "Sperren lösen (ohne Löschen)", self.release_locks_only).pack(side="left")
+        ).pack(side="left", padx=(0, 5))
+        self._make_btn(row_a1, "Ablageort öffnen", self.open_selected_location).pack(side="left", padx=(0, 5))
+        self._make_btn(row_a1, "Umbenennen...", self.batch_rename_dialog).pack(side="left", padx=(0, 5))
+
+        row_a2 = tk.Frame(act_card, bg=self.bg_card)
+        row_a2.pack(fill="x", pady=(0, 4))
+
+        self._make_btn(row_a2, "Als ZIP packen...", self.zip_selected_items).pack(side="left", padx=(0, 5))
+        self._make_btn(row_a2, "Entpacken...", self.choose_unzip_popup).pack(side="left", padx=(0, 5))
+        self._make_btn(row_a2, "Zulassen", self.unblock_selected_items).pack(side="left", padx=(0, 5))
+        self._make_btn(row_a2, "Sperre lösen (ohne Löschen)", self.release_locks_only).pack(side="left")
 
         self.kill_locks_explorer_var = tk.BooleanVar(value=bool(self.config_data.get("kill_locks_explorer", False)))
 
@@ -2698,35 +2801,38 @@ class RobocopyWorkbench:
 
         tk.Checkbutton(
             row_b,
-            text="Haken 'Zulassen' (Zone.Identifier beim Entpacken/Verarbeiten entfernen)",
+            text="Zulassen beim Entpacken\n(Zone.Identifier entfernen)",
             variable=self.unblock_var,
             command=lambda: self.save_config(show_info=False),
             bg=self.bg_card,
             fg=self.fg_text,
             selectcolor=self.bg_input,
-            font=("Segoe UI", 9),
-        ).pack(side="left", padx=(0, 14))
+            justify="left",
+            font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 12))
 
         tk.Checkbutton(
             row_b,
-            text="ZIP automatisch im selben Ordner entpacken",
+            text="ZIP im selben Ordner\nentpacken",
             variable=self.auto_unzip_var,
             command=lambda: self.save_config(show_info=False),
             bg=self.bg_card,
             fg=self.fg_text,
             selectcolor=self.bg_input,
-            font=("Segoe UI", 9),
-        ).pack(side="left", padx=(0, 14))
+            justify="left",
+            font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 12))
 
         tk.Checkbutton(
             row_b,
-            text="Backup-Files (<Name>_TTMMJJJJ_HHMM.zip)",
+            text="Backup-Name\n(<Name>_TTMMJJJJ_HHMM.zip)",
             variable=self.backup_files_var,
             command=lambda: self.save_config(show_info=False),
             bg=self.bg_card,
             fg=self.fg_text,
             selectcolor=self.bg_input,
-            font=("Segoe UI", 9),
+            justify="left",
+            font=("Segoe UI", 8),
         ).pack(side="left")
 
         # 3. Tabelle mit 2-Spalten-Umbenennung ("Dateiname" | "Endung") & Datum
@@ -2805,9 +2911,13 @@ class RobocopyWorkbench:
         grid_wrap.rowconfigure(0, weight=1)
         grid_wrap.columnconfigure(0, weight=1)
 
+        self._tree_hover_tip: tk.Toplevel | None = None
+        self._tree_hover_iid: str | None = None
         self.tree.bind("<Button-1>", self._on_tree_single_click, add="+")
         self.tree.bind("<Double-1>", self._on_tree_double_click)
         self.tree.bind("<ButtonRelease-1>", self._on_tree_release)
+        self.tree.bind("<Motion>", self._on_tree_hover_motion, add="+")
+        self.tree.bind("<Leave>", self._on_tree_hover_leave, add="+")
 
     def _persist_col_widths(self):
         if not hasattr(self, "tree"):
@@ -3035,6 +3145,54 @@ class RobocopyWorkbench:
 
         if opened_any:
             self.append_log(f"[Explorer] Aktive Elemente gestartet.\n")
+
+    def _hide_tree_hover_tip(self):
+        self._tree_hover_iid = None
+        tip = getattr(self, "_tree_hover_tip", None)
+        if tip is not None:
+            try:
+                tip.destroy()
+            except Exception:
+                pass
+            self._tree_hover_tip = None
+
+    def _on_tree_hover_leave(self, _event=None):
+        self._hide_tree_hover_tip()
+
+    def _on_tree_hover_motion(self, event):
+        region = self.tree.identify("region", event.x, event.y)
+        if region != "cell":
+            self._hide_tree_hover_tip()
+            return
+        iid = self.tree.identify_row(event.y)
+        if not iid or iid not in self.entries_by_iid:
+            self._hide_tree_hover_tip()
+            return
+        if iid == self._tree_hover_iid and self._tree_hover_tip is not None and self._tree_hover_tip.winfo_exists():
+            self._tree_hover_tip.geometry(f"+{event.x_root + 16}+{event.y_root + 16}")
+            return
+
+        self._hide_tree_hover_tip()
+        rec = self.entries_by_iid[iid]
+        full_p = rec["path"]
+        folder_p = os.path.dirname(full_p)
+        tw = tk.Toplevel(self.tree)
+        tw.wm_overrideredirect(True)
+        tw.attributes("-topmost", True)
+        tw.configure(bg="#334155", padx=1, pady=1)
+        tw.geometry(f"+{event.x_root + 16}+{event.y_root + 16}")
+        box = tk.Frame(tw, bg="#f8fafc", padx=8, pady=5)
+        box.pack(fill="both", expand=True)
+        tk.Label(
+            box,
+            text=f"Speicherort: {folder_p}\nPfad: {full_p}",
+            justify="left",
+            bg="#f8fafc",
+            fg="#0f172a",
+            font=("Segoe UI", 8),
+        ).pack()
+        self._tree_hover_tip = tw
+        self._tree_hover_iid = iid
 
     def _on_tree_single_click(self, event):
         if self.tree.identify("region", event.x, event.y) != "cell":
@@ -3369,19 +3527,52 @@ class RobocopyWorkbench:
         if not sel:
             messagebox.showinfo("Nichts markiert", "Bitte zuerst Ordner oder Dateien anhaken oder markieren.")
             return
-        freed = 0
+        checked_count = 0
+        killed_total = 0
         for iid in sel:
             rec = self.entries_by_iid.get(iid)
             if not rec or not os.path.exists(rec["path"]):
                 continue
             p = rec["path"]
             with self._admin_ctx():
-                kill_locking_processes(p, log_cb=self.append_log)
-            freed += 1
+                killed_total += kill_locking_processes(p, log_cb=self.append_log)
+            rec["active_flag"] = False
+            checked_count += 1
             self._sync_tree_row(iid)
-        if freed:
-            self.append_log(f"[Sperren lösen] Blockierende Programme für {freed} Element(e) geprüft/beendet (ohne Löschen).\n")
-            messagebox.showinfo("Sperren gelöst", f"Blockierende Programme geprüft/beendet ({freed} Element(e)). Dateien blieben unangetastet.")
+        if checked_count:
+            self.append_log(
+                f"[Sperre lösen] {checked_count} Element(e) geprüft, {killed_total} Prozess(e) beendet (Datei blieb erhalten).\n"
+            )
+            messagebox.showinfo(
+                "Sperre gelöst",
+                f"{checked_count} Element(e) geprüft, {killed_total} blockierende(r) Prozess(e) beendet.\n"
+                "Die Datei selbst wurde nicht gelöscht.",
+            )
+
+    def open_selected_location(self):
+        sel = self._get_checked_or_selected_iids()
+        if not sel:
+            messagebox.showinfo("Nichts markiert", "Bitte zuerst eine Datei oder einen Ordner anhaken oder markieren.")
+            return
+        opened_dirs: set[str] = set()
+        for iid in sel:
+            rec = self.entries_by_iid.get(iid)
+            if not rec:
+                continue
+            p = os.path.normpath(rec["path"])
+            if not os.path.exists(p):
+                continue
+            parent_dir = os.path.dirname(p) if os.path.isfile(p) else p
+            if os.name == "nt":
+                if os.path.isfile(p):
+                    subprocess.Popen(["explorer", "/select,", p])
+                elif parent_dir not in opened_dirs:
+                    opened_dirs.add(parent_dir)
+                    os.startfile(parent_dir)  # type: ignore[attr-defined]
+            else:
+                if parent_dir not in opened_dirs:
+                    opened_dirs.add(parent_dir)
+                    subprocess.Popen(["xdg-open", parent_dir])
 
     def _extract_single_zip(self, zip_path: str, dest_dir: str):
         if self.kill_locks_explorer_var.get():
@@ -3804,7 +3995,7 @@ class RobocopyWorkbench:
         self.nuke_kill_locks_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             ctrl,
-            text="Blockierende Programme vorher suchen & beenden",
+            text="Blockierende Programme\nvorher beenden",
             variable=self.nuke_kill_locks_var,
             bg="#dc2626",
             fg="#ffffff",
