@@ -4069,9 +4069,10 @@ class RobocopyWorkbench:
             self.refresh_explorer_list()
             return
 
-        root_dir = self.explorer_dir_var.get().strip()
-        if not os.path.isdir(root_dir):
-            messagebox.showwarning("Ordner fehlt", f"Ordner existiert nicht:\n{root_dir}")
+        raw_root = self.explorer_dir_var.get().strip().strip('"')
+        root_dir = os.path.dirname(raw_root) if (raw_root and os.path.isfile(raw_root)) else raw_root
+        if not root_dir or not os.path.isdir(root_dir):
+            messagebox.showwarning("Ordner fehlt", f"Ordner existiert nicht:\n{raw_root}")
             return
 
         mode = self.search_mode_var.get()
@@ -4146,10 +4147,9 @@ class RobocopyWorkbench:
                                         try:
                                             raw_xml = zf.read(xname).decode("utf-8", errors="ignore")
                                             root_el = ET.fromstring(raw_xml)
-                                            joined_txt = " ".join(
-                                                t.strip() for t in root_el.itertext() if t and t.strip()
-                                            )
-                                            if q_low in joined_txt.lower():
+                                            raw_joined = "".join(t for t in root_el.itertext() if t)
+                                            norm_joined = " ".join(raw_joined.split())
+                                            if q_low in raw_joined.lower() or q_low in norm_joined.lower():
                                                 matched = True
                                                 break
                                         except Exception:
