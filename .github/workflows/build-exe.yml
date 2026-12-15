@@ -19,14 +19,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: PyInstaller installieren
-        run: python -m pip install --upgrade pip pyinstaller
+      - name: Abhängigkeiten installieren
+        run: python -m pip install --upgrade pip pyinstaller reportlab
 
-      - name: EXE bauen
-        run: pyinstaller --onefile --windowed --name RobocopySchnellstart robocopy_tool.py
+      - name: Single-File EXE bauen
+        run: pyinstaller --onefile --windowed --clean --name CopyDings robocopy_werkbank.py
 
       - name: EXE als Artifact hochladen
         uses: actions/upload-artifact@v4
         with:
-          name: RobocopySchnellstart-exe
-          path: dist/RobocopySchnellstart.exe
+          name: CopyDings-v1.0-exe
+          path: dist/CopyDings.exe
