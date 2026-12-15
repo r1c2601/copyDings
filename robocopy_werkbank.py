@@ -2144,8 +2144,13 @@ class RobocopyWorkbench:
                 cmd.append("/E")
 
         if self.opt_create_var.get():
+            # Wenn kein /E gesetzt ist und keine Tiefe gewählt wurde, nimmt Robocopy ohne /S oft nur die Root-Ebene
+            if depth_val == 0 and "/E" not in cmd and "/MIR" not in cmd:
+                cmd.append("/E")
             cmd.append("/CREATE")
-            cmd.extend(["/XF", "*"])
+            # /XF * kann bei manchen Robocopy-Versionen/Pfaden (z. B. C:\) das Anlegen leerer Verzeichnisse blockieren;
+            # stattdessen schließen wir nur reguläre Dateien per /XF *.* aus bzw. nutzen /CREATE sauber.
+            cmd.extend(["/XF", "*.*"])
 
         if self.opt_newer_var.get():
             cmd.extend(["/XO", "/FFT"])
