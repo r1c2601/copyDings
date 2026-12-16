@@ -2074,7 +2074,16 @@ class RobocopyWorkbench:
             bd=1,
             font=("Segoe UI", 9),
         ).pack(side="left", fill="x", expand=True, padx=(0, 6), ipady=3)
-        self._make_btn(row2, "Ordner...", self.browse_target_folder).pack(side="left")
+        self._make_btn(row2, "Auswählen...", self.choose_target_popup).pack(side="left")
+
+        # Umschalter zwischen Quelle & Ziel (zwischen den Auswahlzeilen und den Aktions-Buttons)
+        swap_row = tk.Frame(parent, bg=self.bg_app)
+        swap_row.pack(fill="x", pady=(0, 6))
+        self._make_btn(
+            swap_row,
+            "⇅ Quelle ↔ Ziel tauschen",
+            self.swap_source_and_target,
+        ).pack(side="left")
 
         # 3. Aktionsleiste
         actions = tk.Frame(parent, bg=self.bg_app)
@@ -2262,13 +2271,47 @@ class RobocopyWorkbench:
         if path:
             self.source_var.set(os.path.normpath(path))
 
+    def choose_target_popup(self):
+        """Popup für Ziel: 'Zielordner wählen...' oder 'Zieldatei wählen...'."""
+        menu = tk.Menu(self.root, tearoff=0, bg=self.bg_input, fg=self.fg_text)
+        menu.add_command(label="Zielordner wählen...", command=self.browse_target_folder)
+        menu.add_command(label="Zieldatei wählen...", command=self.browse_target_file)
+        try:
+            x = self.root.winfo_pointerx()
+            y = self.root.winfo_pointery()
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
     def browse_target_folder(self):
+        init_dir = self.target_var.get().strip().strip('"')
+        if init_dir and os.path.isfile(init_dir):
+            init_dir = os.path.dirname(init_dir)
         path = filedialog.askdirectory(
             title="Zielverzeichnis auswählen",
-            initialdir=self.target_var.get() or None,
+            initialdir=init_dir or None,
         )
         if path:
             self.target_var.set(os.path.normpath(path))
+
+    def browse_target_file(self):
+        init_dir = self.target_var.get().strip().strip('"')
+        if init_dir and os.path.isfile(init_dir):
+            init_dir = os.path.dirname(init_dir)
+        path = filedialog.askopenfilename(
+            title="Zieldatei auswählen (übernimmt Zielpfad)",
+            initialdir=init_dir or None,
+        )
+        if path:
+            self.target_var.set(os.path.normpath(path))
+
+    def swap_source_and_target(self):
+        src_val = self.source_var.get()
+        tgt_val = self.target_var.get()
+        self.source_var.set(tgt_val)
+        self.target_var.set(src_val)
+        self.save_config(show_info=False)
+        self.append_log(f"[Tausch] Quelle <-> Ziel getauscht: '{tgt_val}' -> '{src_val}'\n")
 
     def _prepare_target_conflict(self, source: str, target: str) -> tuple[str, str] | None:
         """
@@ -2279,13 +2322,17 @@ class RobocopyWorkbench:
             return target, "Standard-Ziel ohne *_alt-Umbennung"
 
         norm_src = os.path.normpath(source)
-        norm_tgt = os.path.normpath(target)
+        raw_tgt = os.path.normpath(target)
+        tgt_is_existing_file = os.path.isfile(raw_tgt)
+        norm_tgt = os.path.dirname(raw_tgt) if tgt_is_existing_file else raw_tgt
         src_base = os.path.basename(norm_src)
 
         if not os.path.isdir(norm_tgt):
             return norm_tgt, f"Zielverzeichnis noch nicht vorhanden ({norm_tgt})"
 
-        if os.path.isfile(norm_src):
+        if tgt_is_existing_file:
+            candidates = [raw_tgt]
+        elif os.path.isfile(norm_src):
             single_cand = os.path.join(norm_tgt, src_base)
             candidates = [single_cand] if os.path.exists(single_cand) else []
         else:
@@ -2333,7 +2380,8 @@ class RobocopyWorkbench:
 
     def build_robocopy_cmd(self, source: str, target: str) -> list[str]:
         norm_source = os.path.normpath(source)
-        norm_target = os.path.normpath(target)
+        raw_target = os.path.normpath(target)
+        norm_target = os.path.dirname(raw_target) if os.path.isfile(raw_target) else raw_target
 
         depth_val = 0
         try:
