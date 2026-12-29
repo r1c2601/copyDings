@@ -82,5 +82,3 @@ pyinstaller --onefile --noconsole --name CopyDings robocopy_werkbank.py
 ```
 
 ---
-
-*License: Add your preferred license (e.g., MIT) here.*
